@@ -1,0 +1,268 @@
+import type http from "node:http";
+
+export type BackendMode = "auto" | "unkernel" | "mock";
+
+export interface CustomDistroSpec {
+  name: string;
+  url: string;
+  sha256?: string;
+  size?: number;
+}
+
+export interface ExecOptions {
+  args?: string[];
+  cwd?: string;
+  env?: Record<string, string>;
+  input?: string;
+  timeoutMs?: number;
+}
+
+export interface ExecResult {
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+  durationMs: number;
+}
+
+export interface FileEntry {
+  name: string;
+  path: string;
+  type: "file" | "directory";
+}
+
+export interface SandboxCreateSpec {
+  id?: string;
+  tenantId?: string;
+  image?: string | CustomDistroSpec;
+  distro?: string | CustomDistroSpec;
+  memoryMiB?: number;
+  cpus?: number;
+  ttlMs?: number;
+  snapshotId?: string;
+  mounts?: Record<string, string | object>;
+  egressPolicy?: { allowlist?: string[]; denylist?: string[] };
+  metadata?: Record<string, unknown>;
+}
+
+export interface SandboxInfo {
+  id: string;
+  tenantId: string;
+  distro: string;
+  backend: string;
+  status: "running" | "paused" | "stopped";
+  memoryMiB: number;
+  cpus: number;
+  bootTimeMs: number;
+  fromWarmPool: boolean;
+  mounts: string[];
+  snapshotId: string | null;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+  expiresAt: string | null;
+}
+
+export interface JspiDetection {
+  supported: boolean;
+  nodeVersion: string;
+  major: number;
+  hint: string;
+}
+
+export function detectJspiSupport(): JspiDetection;
+export function normalizeGuestPath(targetPath: string, cwd?: string): string;
+export function createBackend(mode?: BackendMode, options?: Record<string, unknown>): Promise<UnkernelBackend | MockBackend>;
+
+export class SandboxError extends Error {
+  code: string;
+  statusCode: number;
+  details?: Record<string, unknown>;
+  constructor(message: string, code?: string, statusCode?: number, details?: Record<string, unknown>);
+  toJSON(): { error: { code: string; message: string; details?: Record<string, unknown> } };
+}
+export class SandboxNotFoundError extends SandboxError {}
+export class SandboxStateError extends SandboxError {}
+export class PolicyDeniedError extends SandboxError {}
+export class QuotaExceededError extends SandboxError {}
+export class ExecutionTimeoutError extends SandboxError {}
+export class BackendUnavailableError extends SandboxError {}
+
+export class UnkernelBackend {
+  name: "unkernel";
+  constructor(options?: { defaultDistro?: string; defaultMemoryMiB?: number; defaultCpus?: number });
+  spawn(config?: Record<string, unknown>): Promise<unknown>;
+}
+
+export class MockBackend {
+  name: "mock";
+  constructor(options?: { defaultDistro?: string; defaultMemoryMiB?: number; defaultCpus?: number });
+  spawn(config?: Record<string, unknown>): Promise<unknown>;
+}
+
+export class SnapshotStore {
+  save(snapshot: Record<string, unknown>, meta?: Record<string, unknown>): Record<string, unknown>;
+  get(snapshotId: string): Record<string, unknown> | null;
+  delete(snapshotId: string): boolean;
+  list(): Array<Record<string, unknown>>;
+}
+
+export class WarmPool {
+  constructor(backend: UnkernelBackend | MockBackend, options?: { maxPerTemplate?: number });
+  prewarm(template: { distro?: string | CustomDistroSpec; memoryMiB?: number; cpus?: number }, count?: number): Promise<number>;
+  acquire(config: Record<string, unknown>): Promise<{ vm: unknown; fromPool: boolean }>;
+  stats(): Record<string, unknown>;
+  drain(): Promise<void>;
+}
+
+export class SandboxManager {
+  backend: UnkernelBackend | MockBackend;
+  snapshots: SnapshotStore;
+  warmPool: WarmPool;
+  constructor(options: {
+    backend: UnkernelBackend | MockBackend;
+    maxSandboxes?: number;
+    defaultTtlMs?: number;
+    defaultMemoryMiB?: number;
+    defaultCpus?: number;
+    reaperIntervalMs?: number;
+    mountGuard?: MountGuard | null;
+    egressBroker?: EgressBroker | null;
+    llmProxy?: LlmProxy | null;
+  });
+  create(spec?: SandboxCreateSpec): Promise<SandboxInfo>;
+  get(sandboxId: string): SandboxInfo;
+  list(filter?: { tenantId?: string; status?: string }): SandboxInfo[];
+  exec(sandboxId: string, command: string, opts?: ExecOptions): Promise<ExecResult>;
+  writeFile(sandboxId: string, filePath: string, content: string | Buffer): Promise<{ path: string; bytes: number }>;
+  readFile(sandboxId: string, filePath: string): Promise<string>;
+  listFiles(sandboxId: string, dirPath?: string): Promise<FileEntry[]>;
+  previewFetch(sandboxId: string, port: number, reqPath?: string, init?: RequestInit): Promise<Response>;
+  pause(sandboxId: string): Promise<SandboxInfo>;
+  resume(sandboxId: string): Promise<SandboxInfo>;
+  kill(sandboxId: string): Promise<{ id: string; status: "stopped" }>;
+  reapExpired(): Promise<string[]>;
+  stats(): Record<string, unknown>;
+  close(): Promise<void>;
+}
+
+export function isPrivateOrBlockedIp(rawIp: string): boolean;
+export function assertSafeUrl(
+  rawUrl: string,
+  options?: { allowedProtocols?: string[]; lookup?: (hostname: string) => Promise<string[]> }
+): Promise<{ url: URL; resolvedIps: string[] }>;
+
+export class CredentialVault {
+  set(name: string, spec: { value: string; allowedHosts: string[]; allowedPaths?: string[] }): void;
+  delete(name: string): boolean;
+  listNames(): string[];
+  injectHeaders(targetUrl: URL | string, headers?: Record<string, string>): { headers: Record<string, string>; injectedSecrets: string[] };
+}
+
+export class EgressBroker {
+  vault: CredentialVault;
+  auditLog: Array<Record<string, unknown>>;
+  constructor(options?: {
+    allowlist?: string[];
+    denylist?: string[];
+    maxResponseBytes?: number;
+    maxRedirects?: number;
+    vault?: CredentialVault;
+    fetchImpl?: typeof fetch;
+    lookup?: (hostname: string) => Promise<string[]>;
+  });
+  fetch(
+    rawUrl: string,
+    init?: RequestInit,
+    context?: { sandboxId?: string; policy?: { allowlist?: string[]; denylist?: string[] } }
+  ): Promise<{ status: number; headers: Record<string, string>; body: string }>;
+}
+
+export class LlmProxy {
+  constructor(options?: {
+    baseUrl?: string;
+    apiKey?: string;
+    allowedModels?: string[];
+    maxTokensPerSession?: number;
+    handler?: (req: Record<string, unknown>) => Promise<Record<string, unknown>>;
+    fetchImpl?: typeof fetch;
+  });
+  getUsage(sessionId: string): { promptTokens: number; completionTokens: number; totalTokens: number; calls: number };
+  chat(sessionId: string, request: Record<string, unknown>): Promise<Record<string, unknown>>;
+}
+
+export class MountGuard {
+  constructor(options: { baseDir: string; readOnly?: boolean });
+  resolveTenantPath(tenantId: string, requestedSubpath?: string): Promise<{ hostPath: string; readOnly: boolean; tenantId: string }>;
+}
+
+export interface S3LikeClient {
+  getObject(bucket: string, key: string): Promise<string | Buffer | null>;
+  putObject(bucket: string, key: string, body: string | Buffer): Promise<void>;
+  listObjects(bucket: string, prefix?: string): Promise<string[]>;
+}
+
+export class S3VirtualFs {
+  stats: { cacheHits: number; cacheMisses: number; writes: number; reads: number };
+  auditLog: Array<Record<string, unknown>>;
+  constructor(options: {
+    bucket: string;
+    prefix?: string;
+    readOnly?: boolean;
+    maxCacheEntries?: number;
+    maxFileBytes?: number;
+    client: S3LikeClient;
+  });
+  readFile(relPath: string): Promise<string>;
+  writeFile(relPath: string, content: string | Buffer): Promise<{ key: string; bytes: number }>;
+  listDir(relPath?: string): Promise<Array<{ name: string; type: "file" | "directory" }>>;
+}
+
+export class InMemoryS3Client implements S3LikeClient {
+  constructor(initialObjects?: Record<string, string>);
+  getObject(bucket: string, key: string): Promise<string | null>;
+  putObject(bucket: string, key: string, body: string | Buffer): Promise<void>;
+  listObjects(bucket: string, prefix?: string): Promise<string[]>;
+}
+
+export class AgentRuntime {
+  constructor(options: {
+    manager: SandboxManager;
+    llmProxy: LlmProxy;
+    egressBroker?: EgressBroker | null;
+    maxSteps?: number;
+    approvalRequiredTools?: string[];
+    requestApproval?: (ctx: { sandboxId: string; tool: string; args: Record<string, unknown> }) => Promise<boolean>;
+  });
+  runTurn(
+    sandboxId: string,
+    prompt: string,
+    options?: { model?: string; maxSteps?: number; systemPrompt?: string; onEvent?: (ev: Record<string, unknown>) => void }
+  ): Promise<{ sandboxId: string; answer: string; steps: number; usage: Record<string, number>; events: Array<Record<string, unknown>> }>;
+}
+
+export function createSandboxServer(options: {
+  manager: SandboxManager;
+  agentRuntime?: AgentRuntime | null;
+  egressBroker?: EgressBroker | null;
+  apiKey?: string | null;
+}): http.Server;
+
+export class Sandbox {
+  id: string;
+  info: SandboxInfo | null;
+  commands: { run(command: string, opts?: ExecOptions): Promise<ExecResult> };
+  files: {
+    write(filePath: string, content: string): Promise<{ path: string; bytes: number }>;
+    read(filePath: string): Promise<string>;
+    list(dirPath?: string): Promise<FileEntry[]>;
+  };
+  agent: {
+    runTurn(prompt: string, opts?: { model?: string; maxSteps?: number }): Promise<Record<string, unknown>>;
+  };
+  static create(options?: SandboxCreateSpec & { baseUrl?: string; apiKey?: string; fetchImpl?: typeof fetch }): Promise<Sandbox>;
+  static connect(id: string, options?: { baseUrl?: string; apiKey?: string; fetchImpl?: typeof fetch }): Promise<Sandbox>;
+  refresh(): Promise<SandboxInfo>;
+  pause(): Promise<SandboxInfo>;
+  resume(): Promise<SandboxInfo>;
+  kill(): Promise<{ id: string; status: "stopped" }>;
+  previewFetch(port: number, reqPath?: string): Promise<Response>;
+}

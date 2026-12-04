@@ -1,0 +1,67 @@
+{
+  "name": "unkernel-sandbox",
+  "version": "0.1.0",
+  "description": "Zero-KVM WebAssembly Linux sandbox for AI Agents powered by pithings/unkernel — OpenSandbox-compatible API, zero-credential egress, S3/9p mounts, and Kubernetes-ready deployment.",
+  "type": "module",
+  "main": "./src/index.js",
+  "types": "./types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./types/index.d.ts",
+      "import": "./src/index.js"
+    },
+    "./sdk": {
+      "types": "./types/index.d.ts",
+      "import": "./src/sdk/client.js"
+    },
+    "./server": {
+      "types": "./types/index.d.ts",
+      "import": "./src/server/http.js"
+    }
+  },
+  "bin": {
+    "unkernel-sandbox": "./bin/unkernel-sandbox.js",
+    "usbx": "./bin/unkernel-sandbox.js"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "types/",
+    "scripts/",
+    "deploy/",
+    "docs/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "start": "node ./bin/unkernel-sandbox.js serve",
+    "doctor": "node ./bin/unkernel-sandbox.js doctor",
+    "test": "node --test ./test/*.test.js",
+    "test:watch": "node --test --watch ./test/*.test.js"
+  },
+  "keywords": [
+    "unkernel",
+    "wasm",
+    "webassembly",
+    "linux",
+    "sandbox",
+    "ai-agent",
+    "opensandbox",
+    "kubernetes",
+    "9p",
+    "s3",
+    "security"
+  ],
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=18.19.0"
+  },
+  "peerDependencies": {
+    "unkernel": ">=0.1.0"
+  },
+  "peerDependenciesMeta": {
+    "unkernel": {
+      "optional": true
+    }
+  }
+}

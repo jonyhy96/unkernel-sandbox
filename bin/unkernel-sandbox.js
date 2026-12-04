@@ -1,0 +1,203 @@
+#!/usr/bin/env node
+import {
+  AgentRuntime,
+  createBackend,
+  createSandboxServer,
+  CredentialVault,
+  detectJspiSupport,
+  EgressBroker,
+  LlmProxy,
+  MountGuard,
+  Sandbox,
+  SandboxManager,
+} from "../src/index.js";
+
+function parseArgs(argv) {
+  const [cmd = "help", ...rest] = argv;
+  const flags = {};
+  const positional = [];
+  for (let i = 0; i < rest.length; i++) {
+    const token = rest[i];
+    if (token.startsWith("--")) {
+      const key = token.slice(2);
+      const next = rest[i + 1];
+      if (!next || next.startsWith("--")) {
+        flags[key] = true;
+      } else {
+        flags[key] = next;
+        i++;
+      }
+    } else {
+      positional.push(token);
+    }
+  }
+  return { cmd, flags, positional };
+}
+
+function printHelp() {
+  console.log(`unkernel-sandbox (usbx) — Zero-KVM WebAssembly Linux Sandbox for AI Agents
+
+Usage:
+  usbx doctor                                Check Node.js JSPI & unkernel runtime readiness
+  usbx serve [options]                       Start OpenSandbox-compatible HTTP server
+    --port <8080>                            Listen port (env: PORT)
+    --host <0.0.0.0>                         Bind host (env: HOST)
+    --backend <auto|unkernel|mock>           Sandbox runtime backend (default: auto)
+    --max-sandboxes <128>                    Max concurrent active sandboxes
+    --allow-domains <d1,d2>                  Comma-separated egress FQDN allowlist
+    --s3-fuse-dir <path>                     Host S3 FUSE CSI base directory for MountGuard
+    --api-key <token>                        Optional Bearer token (env: SANDBOX_API_KEY)
+    --prewarm <N>                            Pre-warm N alpine instances into WarmPool
+  usbx run "<command>" [--image alpine]      Run a one-shot command in an ephemeral sandbox
+  usbx ps [--url http://127.0.0.1:8080]      List sandboxes on a running server
+  usbx exec <id> "<command>" [--url ...]     Execute a command in an existing sandbox
+`);
+}
+
+async function cmdDoctor() {
+  const jspi = detectJspiSupport();
+  let unkernelInstalled = false;
+  try {
+    await import("unkernel");
+    unkernelInstalled = true;
+  } catch {
+    unkernelInstalled = false;
+  }
+
+  console.log(
+    JSON.stringify(
+      {
+        nodeVersion: jspi.nodeVersion,
+        jspiSupported: jspi.supported,
+        unkernelInstalled,
+        recommendedBackend: jspi.supported && unkernelInstalled ? "unkernel" : "mock",
+        hint: jspi.hint,
+      },
+      null,
+      2
+    )
+  );
+}
+
+async function cmdServe(flags) {
+  const port = Number.parseInt(flags.port || process.env.PORT || "8080", 10);
+  const host = flags.host || process.env.HOST || "0.0.0.0";
+  const backendMode = flags.backend || process.env.SANDBOX_BACKEND || "auto";
+  const maxSandboxes = Number.parseInt(flags["max-sandboxes"] || "128", 10);
+  const apiKey = flags["api-key"] || process.env.SANDBOX_API_KEY || null;
+
+  const backend = await createBackend(backendMode);
+  const allowlist = (flags["allow-domains"] || process.env.EGRESS_ALLOWLIST || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const vault = new CredentialVault();
+  const egressBroker = new EgressBroker({ allowlist, vault });
+  const llmProxy = new LlmProxy();
+  const mountGuard = flags["s3-fuse-dir"]
+    ? new MountGuard({ baseDir: flags["s3-fuse-dir"], readOnly: true })
+    : null;
+
+  const manager = new SandboxManager({
+    backend,
+    maxSandboxes,
+    mountGuard,
+    egressBroker,
+    llmProxy,
+  });
+
+  const prewarmCount = Number.parseInt(flags.prewarm || "0", 10);
+  if (prewarmCount > 0) {
+    await manager.warmPool.prewarm({ distro: "alpine", memoryMiB: 128, cpus: 1 }, prewarmCount);
+  }
+
+  const agentRuntime = new AgentRuntime({ manager, llmProxy, egressBroker });
+  const server = createSandboxServer({ manager, agentRuntime, egressBroker, apiKey });
+
+  server.listen(port, host, () => {
+    const displayHost = host === "0.0.0.0" ? "127.0.0.1" : host;
+    console.log(
+      `[unkernel-sandbox] listening on http://${host}:${port} (backend=${backend.name}, maxSandboxes=${maxSandboxes}, allowlist=${allowlist.join(",") || "deny-all"})`
+    );
+    console.log(`[unkernel-sandbox] Web Playground: http://${displayHost}:${port}/playground`);
+  });
+
+  const shutdown = async () => {
+    console.log("\n[unkernel-sandbox] shutting down...");
+    server.close();
+    await manager.close();
+    process.exit(0);
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+}
+
+async function cmdRun(flags, positional) {
+  const command = positional.join(" ");
+  if (!command) {
+    console.error("Error: missing command. Example: usbx run \"uname -a\"");
+    process.exit(1);
+  }
+  const backend = await createBackend(flags.backend || "auto");
+  const manager = new SandboxManager({ backend });
+  try {
+    const sbx = await manager.create({ image: flags.image || "alpine" });
+    const res = await manager.exec(sbx.id, command);
+    if (res.stdout) process.stdout.write(res.stdout);
+    if (res.stderr) process.stderr.write(res.stderr);
+    await manager.kill(sbx.id);
+    process.exit(res.exitCode);
+  } finally {
+    await manager.close();
+  }
+}
+
+async function cmdPs(flags) {
+  const baseUrl = (flags.url || process.env.UNKERNEL_SANDBOX_URL || "http://127.0.0.1:8080").replace(/\/$/, "");
+  const headers = {};
+  const apiKey = flags["api-key"] || process.env.UNKERNEL_SANDBOX_API_KEY;
+  if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+  const res = await fetch(`${baseUrl}/v1/sandboxes`, { headers });
+  const data = await res.json();
+  console.log(JSON.stringify(data, null, 2));
+}
+
+async function cmdExec(flags, positional) {
+  const [id, ...cmdParts] = positional;
+  const command = cmdParts.join(" ");
+  if (!id || !command) {
+    console.error("Usage: usbx exec <sandbox-id> \"<command>\"");
+    process.exit(1);
+  }
+  const sbx = await Sandbox.connect(id, {
+    baseUrl: flags.url,
+    apiKey: flags["api-key"],
+  });
+  const res = await sbx.commands.run(command);
+  if (res.stdout) process.stdout.write(res.stdout);
+  if (res.stderr) process.stderr.write(res.stderr);
+  process.exit(res.exitCode);
+}
+
+const { cmd, flags, positional } = parseArgs(process.argv.slice(2));
+switch (cmd) {
+  case "doctor":
+    await cmdDoctor();
+    break;
+  case "serve":
+    await cmdServe(flags);
+    break;
+  case "run":
+    await cmdRun(flags, positional);
+    break;
+  case "ps":
+    await cmdPs(flags);
+    break;
+  case "exec":
+    await cmdExec(flags, positional);
+    break;
+  default:
+    printHelp();
+    break;
+}

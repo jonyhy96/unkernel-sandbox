@@ -1,0 +1,11 @@
+node_modules/
+dist/
+coverage/
+*.img
+*.erofs
+*.ext4
+*.snap
+.env
+.env.local
+.DS_Store
+tmp/

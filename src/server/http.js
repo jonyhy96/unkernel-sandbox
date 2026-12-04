@@ -1,0 +1,240 @@
+import http from "node:http";
+import { SandboxError } from "../core/errors.js";
+import { renderPlaygroundHtml } from "./playground.js";
+
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
+
+async function readJsonBody(req) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > MAX_BODY_BYTES) {
+      throw new SandboxError("Request body exceeds 2MB limit", "PAYLOAD_TOO_LARGE", 413);
+    }
+    chunks.push(chunk);
+  }
+  if (chunks.length === 0) return {};
+  const text = Buffer.concat(chunks).toString("utf8").trim();
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new SandboxError("Invalid JSON request body", "INVALID_JSON", 400);
+  }
+}
+
+function sendJson(res, statusCode, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    "content-type": "application/json; charset=utf-8",
+    "content-length": Buffer.byteLength(body),
+  });
+  res.end(body);
+}
+
+/**
+ * Create an OpenSandbox-compatible HTTP Control Plane & Data Plane server.
+ *
+ * Routes:
+ * - GET    /healthz
+ * - GET    /v1/stats
+ * - POST   /v1/sandboxes
+ * - GET    /v1/sandboxes
+ * - GET    /v1/sandboxes/:id
+ * - DELETE /v1/sandboxes/:id
+ * - POST   /v1/sandboxes/:id/pause
+ * - POST   /v1/sandboxes/:id/resume
+ * - POST   /v1/sandboxes/:id/commands
+ * - POST   /v1/sandboxes/:id/files/write
+ * - GET    /v1/sandboxes/:id/files/read?path=...
+ * - GET    /v1/sandboxes/:id/files/list?path=...
+ * - POST   /v1/sandboxes/:id/turns                (JSON or SSE via Accept: text/event-stream)
+ * - POST   /v1/sandboxes/:id/egress/fetch
+ * - ALL    /v1/sandboxes/:id/preview/:port/*
+ */
+export function createSandboxServer({
+  manager,
+  agentRuntime = null,
+  egressBroker = null,
+  apiKey = null,
+}) {
+  const server = http.createServer(async (req, res) => {
+    try {
+      const method = req.method || "GET";
+      const parsedUrl = new URL(req.url || "/", "http://localhost");
+      const pathname = parsedUrl.pathname;
+
+      if (pathname === "/healthz" && method === "GET") {
+        return sendJson(res, 200, { status: "ok", backend: manager.backend.name });
+      }
+
+      if ((pathname === "/" || pathname === "/playground") && method === "GET") {
+        const html = renderPlaygroundHtml();
+        res.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "content-length": Buffer.byteLength(html),
+        });
+        res.end(html);
+        return;
+      }
+
+      // Optional bearer token auth for all /v1/* endpoints
+      if (apiKey) {
+        const auth = req.headers.authorization || "";
+        if (auth !== `Bearer ${apiKey}`) {
+          return sendJson(res, 401, {
+            error: { code: "UNAUTHORIZED", message: "Missing or invalid Bearer token" },
+          });
+        }
+      }
+
+      if (pathname === "/v1/stats" && method === "GET") {
+        return sendJson(res, 200, manager.stats());
+      }
+
+      if (pathname === "/v1/sandboxes" && method === "POST") {
+        const body = await readJsonBody(req);
+        const created = await manager.create(body);
+        return sendJson(res, 201, created);
+      }
+
+      if (pathname === "/v1/sandboxes" && method === "GET") {
+        const tenantId = parsedUrl.searchParams.get("tenantId") || undefined;
+        const status = parsedUrl.searchParams.get("status") || undefined;
+        return sendJson(res, 200, { sandboxes: manager.list({ tenantId, status }) });
+      }
+
+      // Preview tunnel: /v1/sandboxes/:id/preview/:port/...
+      const previewMatch = pathname.match(/^\/v1\/sandboxes\/([^/]+)\/preview\/(\d+)(\/.*)?$/);
+      if (previewMatch) {
+        const [, id, portStr, subPath = "/"] = previewMatch;
+        const port = Number.parseInt(portStr, 10);
+        const upstream = await manager.previewFetch(id, port, subPath + parsedUrl.search, {
+          method,
+        });
+        const text = await upstream.text();
+        res.writeHead(upstream.status || 200, upstream.headers || { "content-type": "text/plain" });
+        res.end(text);
+        return;
+      }
+
+      // Sandbox-scoped routes: /v1/sandboxes/:id[/:action[/:sub]]
+      const sbxMatch = pathname.match(/^\/v1\/sandboxes\/([^/]+)(?:\/(.*))?$/);
+      if (sbxMatch) {
+        const id = decodeURIComponent(sbxMatch[1]);
+        const rest = sbxMatch[2] || "";
+
+        if (!rest && method === "GET") {
+          return sendJson(res, 200, manager.get(id));
+        }
+        if (!rest && method === "DELETE") {
+          return sendJson(res, 200, await manager.kill(id));
+        }
+        if (rest === "pause" && method === "POST") {
+          return sendJson(res, 200, await manager.pause(id));
+        }
+        if (rest === "resume" && method === "POST") {
+          return sendJson(res, 200, await manager.resume(id));
+        }
+        if (rest === "commands" && method === "POST") {
+          const body = await readJsonBody(req);
+          if (!body.command || typeof body.command !== "string") {
+            throw new SandboxError("Field 'command' is required", "INVALID_ARGUMENT", 400);
+          }
+          const result = await manager.exec(id, body.command, {
+            args: body.args,
+            cwd: body.cwd,
+            env: body.env,
+            input: body.input,
+            timeoutMs: body.timeoutMs,
+          });
+          return sendJson(res, 200, result);
+        }
+        if (rest === "files/write" && method === "POST") {
+          const body = await readJsonBody(req);
+          if (!body.path) {
+            throw new SandboxError("Field 'path' is required", "INVALID_ARGUMENT", 400);
+          }
+          const result = await manager.writeFile(id, body.path, body.content ?? "");
+          return sendJson(res, 200, result);
+        }
+        if (rest === "files/read" && method === "GET") {
+          const targetPath = parsedUrl.searchParams.get("path");
+          if (!targetPath) {
+            throw new SandboxError("Query parameter 'path' is required", "INVALID_ARGUMENT", 400);
+          }
+          const content = await manager.readFile(id, targetPath);
+          return sendJson(res, 200, { path: targetPath, content });
+        }
+        if (rest === "files/list" && method === "GET") {
+          const dirPath = parsedUrl.searchParams.get("path") || "/workspace";
+          const entries = await manager.listFiles(id, dirPath);
+          return sendJson(res, 200, { path: dirPath, entries });
+        }
+        if (rest === "egress/fetch" && method === "POST") {
+          if (!egressBroker) {
+            throw new SandboxError("Egress broker is not enabled", "EGRESS_DISABLED", 403);
+          }
+          const body = await readJsonBody(req);
+          if (!body.url) {
+            throw new SandboxError("Field 'url' is required", "INVALID_ARGUMENT", 400);
+          }
+          const result = await egressBroker.fetch(
+            body.url,
+            { method: body.method || "GET", headers: body.headers || {}, body: body.body },
+            { sandboxId: id }
+          );
+          return sendJson(res, 200, result);
+        }
+        if (rest === "turns" && method === "POST") {
+          if (!agentRuntime) {
+            throw new SandboxError("Agent runtime is not configured on this server", "AGENT_DISABLED", 501);
+          }
+          const body = await readJsonBody(req);
+          if (!body.prompt) {
+            throw new SandboxError("Field 'prompt' is required", "INVALID_ARGUMENT", 400);
+          }
+
+          const wantsSse = (req.headers.accept || "").includes("text/event-stream");
+          if (wantsSse) {
+            res.writeHead(200, {
+              "content-type": "text/event-stream; charset=utf-8",
+              "cache-control": "no-cache",
+              connection: "keep-alive",
+            });
+            const turn = await agentRuntime.runTurn(id, body.prompt, {
+              model: body.model,
+              maxSteps: body.maxSteps,
+              onEvent: (ev) => {
+                res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
+              },
+            });
+            res.write(`event: result\ndata: ${JSON.stringify({ answer: turn.answer, steps: turn.steps, usage: turn.usage })}\n\n`);
+            res.end();
+            return;
+          }
+
+          const turn = await agentRuntime.runTurn(id, body.prompt, {
+            model: body.model,
+            maxSteps: body.maxSteps,
+          });
+          return sendJson(res, 200, turn);
+        }
+      }
+
+      return sendJson(res, 404, {
+        error: { code: "NOT_FOUND", message: `Route ${method} ${pathname} not found` },
+      });
+    } catch (err) {
+      if (err instanceof SandboxError) {
+        return sendJson(res, err.statusCode, err.toJSON());
+      }
+      return sendJson(res, 500, {
+        error: { code: "INTERNAL_ERROR", message: err?.message || "Unexpected server error" },
+      });
+    }
+  });
+
+  return server;
+}
