@@ -87,12 +87,25 @@ describe("Server & SDK: OpenSandbox-compatible HTTP + SSE integration", () => {
       const cmd = await sbx.commands.run("cat /workspace/app.txt");
       assert.equal(cmd.stdout, "hello world");
 
-      // Preview tunnel over AF_VSOCK
+      // Preview tunnel over AF_VSOCK with sandboxed CSP & nosniff headers
       const preview = await sbx.previewFetch(3000, "/status");
       assert.equal(preview.status, 200);
+      assert.match(preview.headers.get("content-security-policy") || "", /sandbox/);
+      assert.equal(preview.headers.get("x-content-type-options"), "nosniff");
       const previewBody = await preview.json();
       assert.equal(previewBody.port, 3000);
       assert.equal(previewBody.path, "/status");
+
+      // Egress fetch against non-existent sandbox must return 404
+      const badEgress = await fetch(`${baseUrl}/v1/sandboxes/sbx_missing/egress/fetch`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer test-secret-token",
+        },
+        body: JSON.stringify({ url: "https://example.com" }),
+      });
+      assert.equal(badEgress.status, 404);
 
       // Agent Turn via SDK (JSON)
       const turn = await sbx.agent.runTurn("Say hi");

@@ -114,14 +114,7 @@ export class EgressBroker {
         continue;
       }
 
-      const rawText = await response.text();
-      const byteLen = Buffer.byteLength(rawText, "utf8");
-      if (byteLen > this.maxResponseBytes) {
-        throw new PolicyDeniedError(
-          `Response size (${byteLen} bytes) exceeds limit (${this.maxResponseBytes} bytes)`,
-          { byteLen, maxResponseBytes: this.maxResponseBytes }
-        );
-      }
+      const { text: rawText, byteLen } = await readResponseBounded(response, this.maxResponseBytes);
 
       this._recordAudit({
         sandboxId: context.sandboxId || "unknown",
@@ -151,4 +144,42 @@ export class EgressBroker {
       this.auditLog.shift();
     }
   }
+}
+
+async function readResponseBounded(response, maxBytes) {
+  if (response.body && typeof response.body.getReader === "function") {
+    const reader = response.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          total += value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => {});
+            throw new PolicyDeniedError(
+              `Response size exceeds limit (${maxBytes} bytes)`,
+              { maxResponseBytes: maxBytes }
+            );
+          }
+          chunks.push(Buffer.from(value));
+        }
+      }
+      return { text: Buffer.concat(chunks).toString("utf8"), byteLen: total };
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
+  const text = await response.text();
+  const byteLen = Buffer.byteLength(text, "utf8");
+  if (byteLen > maxBytes) {
+    throw new PolicyDeniedError(
+      `Response size (${byteLen} bytes) exceeds limit (${maxBytes} bytes)`,
+      { byteLen, maxResponseBytes: maxBytes }
+    );
+  }
+  return { text, byteLen };
 }

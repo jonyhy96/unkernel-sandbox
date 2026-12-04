@@ -1,9 +1,46 @@
+import { timingSafeEqual } from "node:crypto";
 import http from "node:http";
 import { PolicyDeniedError, SandboxError } from "../core/errors.js";
 import { McpServer } from "../mcp/server.js";
 import { renderPlaygroundHtml } from "./playground.js";
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_PREVIEW_BYTES = 10 * 1024 * 1024;
+const STRIPPED_PREVIEW_HEADERS = new Set([
+  "set-cookie",
+  "transfer-encoding",
+  "content-length",
+  "connection",
+  "content-security-policy",
+]);
+
+function verifyBearerToken(authHeader, expectedKey) {
+  const expected = `Bearer ${expectedKey}`;
+  const a = Buffer.from(String(authHeader || ""), "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+function sanitizePreviewHeaders(rawHeaders) {
+  const safe = {};
+  if (rawHeaders && typeof rawHeaders.entries === "function") {
+    for (const [k, v] of rawHeaders.entries()) {
+      if (!STRIPPED_PREVIEW_HEADERS.has(k.toLowerCase())) safe[k] = v;
+    }
+  } else if (rawHeaders && typeof rawHeaders === "object") {
+    for (const [k, v] of Object.entries(rawHeaders)) {
+      if (!STRIPPED_PREVIEW_HEADERS.has(k.toLowerCase())) safe[k] = v;
+    }
+  }
+  if (!Object.keys(safe).some((k) => k.toLowerCase() === "content-type")) {
+    safe["content-type"] = "text/plain; charset=utf-8";
+  }
+  // Isolate previewed content into an opaque null origin while still allowing scripts & forms
+  safe["content-security-policy"] = "sandbox allow-scripts allow-forms";
+  safe["x-content-type-options"] = "nosniff";
+  return safe;
+}
 
 async function readJsonBody(req) {
   const chunks = [];
@@ -81,10 +118,9 @@ export function createSandboxServer({
         return;
       }
 
-      // Optional bearer token auth for all /v1/* endpoints
+      // Optional bearer token auth for all /v1/* and /mcp endpoints (constant-time)
       if (apiKey) {
-        const auth = req.headers.authorization || "";
-        if (auth !== `Bearer ${apiKey}`) {
+        if (!verifyBearerToken(req.headers.authorization, apiKey)) {
           return sendJson(res, 401, {
             error: { code: "UNAUTHORIZED", message: "Missing or invalid Bearer token" },
           });
@@ -164,13 +200,22 @@ export function createSandboxServer({
       // Preview tunnel: /v1/sandboxes/:id/preview/:port/...
       const previewMatch = pathname.match(/^\/v1\/sandboxes\/([^/]+)\/preview\/(\d+)(\/.*)?$/);
       if (previewMatch) {
-        const [, id, portStr, subPath = "/"] = previewMatch;
+        const [, rawId, portStr, subPath = "/"] = previewMatch;
+        const id = decodeURIComponent(rawId);
         const port = Number.parseInt(portStr, 10);
+        if (port < 1 || port > 65535) {
+          throw new SandboxError(`Invalid preview port '${portStr}'`, "INVALID_ARGUMENT", 400);
+        }
         const upstream = await manager.previewFetch(id, port, subPath + parsedUrl.search, {
           method,
         });
         const text = await upstream.text();
-        res.writeHead(upstream.status || 200, upstream.headers || { "content-type": "text/plain" });
+        if (Buffer.byteLength(text, "utf8") > MAX_PREVIEW_BYTES) {
+          throw new SandboxError("Preview response exceeds 10MB limit", "PAYLOAD_TOO_LARGE", 413);
+        }
+        const safeHeaders = sanitizePreviewHeaders(upstream.headers);
+        safeHeaders["content-length"] = Buffer.byteLength(text, "utf8");
+        res.writeHead(upstream.status || 200, safeHeaders);
         res.end(text);
         return;
       }
@@ -233,6 +278,7 @@ export function createSandboxServer({
           if (!egressBroker) {
             throw new SandboxError("Egress broker is not enabled", "EGRESS_DISABLED", 403);
           }
+          const sandboxPolicy = manager.getEgressPolicy(id);
           const body = await readJsonBody(req);
           if (!body.url) {
             throw new SandboxError("Field 'url' is required", "INVALID_ARGUMENT", 400);
@@ -240,7 +286,7 @@ export function createSandboxServer({
           const result = await egressBroker.fetch(
             body.url,
             { method: body.method || "GET", headers: body.headers || {}, body: body.body },
-            { sandboxId: id }
+            { sandboxId: id, ...(sandboxPolicy ? { policy: sandboxPolicy } : {}) }
           );
           return sendJson(res, 200, result);
         }

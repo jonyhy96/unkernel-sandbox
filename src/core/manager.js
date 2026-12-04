@@ -30,8 +30,12 @@ export class SandboxManager {
     this.backend = options.backend;
     this.maxSandboxes = options.maxSandboxes ?? 128;
     this.defaultTtlMs = options.defaultTtlMs ?? 30 * 60 * 1000;
+    this.maxTtlMs = options.maxTtlMs ?? 24 * 60 * 60 * 1000;
     this.defaultMemoryMiB = options.defaultMemoryMiB ?? 128;
+    this.minMemoryMiB = options.minMemoryMiB ?? 48;
+    this.maxMemoryMiB = options.maxMemoryMiB ?? 2048;
     this.defaultCpus = options.defaultCpus ?? 1;
+    this.maxCpus = options.maxCpus ?? 8;
     this.mountGuard = options.mountGuard || null;
     this.defaultMounts = options.defaultMounts || null;
     this.egressBroker = options.egressBroker || null;
@@ -69,11 +73,34 @@ export class SandboxManager {
     }
 
     const id = spec.id || `sbx_${randomUUID().slice(0, 12)}`;
+    if (this._sandboxes.has(id)) {
+      throw new SandboxStateError(id, this._sandboxes.get(id).status, ["non-existent"]);
+    }
+
     const tenantId = spec.tenantId || "default";
     const distro = spec.image || spec.distro || "alpine";
     const memoryMiB = spec.memoryMiB ?? this.defaultMemoryMiB;
     const cpus = spec.cpus ?? this.defaultCpus;
     const ttlMs = spec.ttlMs ?? this.defaultTtlMs;
+
+    if (!Number.isFinite(memoryMiB) || memoryMiB < this.minMemoryMiB || memoryMiB > this.maxMemoryMiB) {
+      throw new QuotaExceededError(
+        `memoryMiB (${memoryMiB}) must be between ${this.minMemoryMiB} and ${this.maxMemoryMiB}`,
+        { memoryMiB, minMemoryMiB: this.minMemoryMiB, maxMemoryMiB: this.maxMemoryMiB }
+      );
+    }
+    if (!Number.isInteger(cpus) || cpus < 1 || cpus > this.maxCpus) {
+      throw new QuotaExceededError(
+        `cpus (${cpus}) must be an integer between 1 and ${this.maxCpus}`,
+        { cpus, maxCpus: this.maxCpus }
+      );
+    }
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0 || ttlMs > this.maxTtlMs) {
+      throw new QuotaExceededError(
+        `ttlMs (${ttlMs}) must be between 1 and ${this.maxTtlMs}`,
+        { ttlMs, maxTtlMs: this.maxTtlMs }
+      );
+    }
 
     // Resolve and isolate 9p mounts (host S3 FUSE CSI or virtual S3 VFS)
     const resolvedMounts = this.defaultMounts ? { ...this.defaultMounts } : {};
@@ -203,6 +230,11 @@ export class SandboxManager {
       createdAt: rec.createdAt,
       expiresAt: rec.expiresAt ? new Date(rec.expiresAt).toISOString() : null,
     };
+  }
+
+  getEgressPolicy(sandboxId) {
+    const rec = this._require(sandboxId, ["running"]);
+    return rec.egressPolicy || null;
   }
 
   get(sandboxId) {

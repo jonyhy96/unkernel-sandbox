@@ -132,6 +132,28 @@ describe("Security: CredentialVault & EgressBroker", () => {
       () => broker.fetch("https://api.trusted.com/redirect-ssrf"),
       PolicyDeniedError
     );
+
+    // Streaming oversized response cancelled incrementally before buffering full payload
+    let streamCancelled = false;
+    const streamBroker = new EgressBroker({
+      allowlist: ["stream.trusted.com"],
+      maxResponseBytes: 16,
+      lookup: async () => ["93.184.216.34"],
+      fetchImpl: async () => ({
+        status: 200,
+        headers: new Headers(),
+        body: new ReadableStream({
+          pull(controller) {
+            controller.enqueue(new Uint8Array(10));
+          },
+          cancel() {
+            streamCancelled = true;
+          },
+        }),
+      }),
+    });
+    await assert.rejects(() => streamBroker.fetch("https://stream.trusted.com/huge"), PolicyDeniedError);
+    assert.equal(streamCancelled, true);
   });
 });
 

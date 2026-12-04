@@ -89,7 +89,16 @@ describe("Core: SandboxManager lifecycle, WarmPool, Snapshots, S3 mounts", () =>
         PolicyDeniedError
       );
 
-      const sbx = await manager.create({ image: "alpine" });
+      const sbx = await manager.create({ id: "sbx_fixed_1", image: "alpine" });
+      // Duplicate ID must be rejected instead of overwriting existing VM
+      await assert.rejects(
+        () => manager.create({ id: "sbx_fixed_1", image: "alpine" }),
+        /INVALID_SANDBOX_STATE|already|non-existent/
+      );
+      // Out-of-bounds memory/cpus/ttlMs rejected
+      await assert.rejects(() => manager.create({ memoryMiB: 65536 }), QuotaExceededError);
+      await assert.rejects(() => manager.create({ cpus: 64 }), QuotaExceededError);
+      await assert.rejects(() => manager.create({ ttlMs: 0 }), QuotaExceededError);
       await manager.writeFile(sbx.id, "small.txt", "ok");
       const paused = await manager.pause(sbx.id);
       assert.equal(snapshots.stats().storage, "disk");
