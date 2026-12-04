@@ -113,11 +113,6 @@ async function cmdServe(flags) {
     llmProxy,
   });
 
-  const prewarmCount = Number.parseInt(flags.prewarm || "0", 10);
-  if (prewarmCount > 0) {
-    await manager.warmPool.prewarm({ distro: "alpine", memoryMiB: 128, cpus: 1 }, prewarmCount);
-  }
-
   const agentRuntime = new AgentRuntime({ manager, llmProxy, egressBroker });
   const server = createSandboxServer({ manager, agentRuntime, egressBroker, apiKey });
 
@@ -140,6 +135,14 @@ async function cmdServe(flags) {
     );
     console.log(`[unkernel-sandbox] Web Playground: http://${displayHost}:${port}/playground`);
     console.log(`[unkernel-sandbox] MCP HTTP endpoint: http://${displayHost}:${port}/mcp`);
+
+    const prewarmCount = Number.parseInt(flags.prewarm || "0", 10);
+    if (prewarmCount > 0) {
+      manager.warmPool
+        .prewarm({ distro: flags["prewarm-image"] || "base", memoryMiB: 128, cpus: 1 }, prewarmCount)
+        .then((n) => console.log(`[unkernel-sandbox] WarmPool prewarmed ${n} instance(s)`))
+        .catch((err) => console.error(`[unkernel-sandbox] WarmPool prewarm failed: ${err.message}`));
+    }
   });
 
   const shutdown = async () => {

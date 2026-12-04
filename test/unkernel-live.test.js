@@ -120,10 +120,10 @@ describe("Live: Real pithings/unkernel Linux 7.x Wasm VM", { skip: !liveEnabled 
       assert.equal(serverSbx.network.fqdn, "server.mesh");
       assert.equal(clientSbx.network.fqdn, "client.mesh");
 
-      // Start nc TCP listener on port 9000 inside serverSbx
+      // Start deterministic nc TCP listener on port 9000 inside serverSbx
       const serverExec = manager.exec(
         serverSbx.id,
-        'printf "PONG from server\\n" | nc -l -p 9000',
+        'nc -l -p 9000 -e sh -c \'read line; printf "PONG:%s\\n" "$line"; printf "%s\\n" "$line" >&2\'',
         { timeoutMs: 10_000 }
       );
       await new Promise((r) => setTimeout(r, 300));
@@ -137,9 +137,9 @@ describe("Live: Real pithings/unkernel Linux 7.x Wasm VM", { skip: !liveEnabled 
       const serverRes = await serverExec;
 
       assert.equal(serverRes.exitCode, 0);
-      assert.equal(serverRes.stdout.trim(), "PING from client");
+      assert.equal(serverRes.stderr.trim(), "PING from client");
       assert.equal(clientRes.exitCode, 0);
-      assert.equal(clientRes.stdout.trim(), "PONG from server");
+      assert.equal(clientRes.stdout.trim(), "PONG:PING from client");
 
       // Disallowed port (9001) must be refused by SandboxMesh ACL
       const blocked = await manager.exec(

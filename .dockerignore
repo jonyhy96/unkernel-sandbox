@@ -1,0 +1,9 @@
+.git
+node_modules
+test
+docs
+*.img
+*.erofs
+*.ext4
+*.snap
+tmp
