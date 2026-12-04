@@ -25,6 +25,59 @@ export interface ExecResult {
   durationMs: number;
 }
 
+export interface StreamExecOptions extends ExecOptions {
+  signal?: AbortSignal;
+  onInit?: (info: { pid: number | null; command: string; args: string[]; startedAt: number }) => void;
+  onStdout?: (text: string, event: { text: string; timestamp: number }) => void;
+  onStderr?: (text: string, event: { text: string; timestamp: number }) => void;
+  onExit?: (info: { exitCode: number; kind: string; signal: string | null; timedOut: boolean; durationMs: number }) => void;
+  onError?: (err: { code: string; message: string }) => void;
+}
+
+export interface StreamExecResult extends ExecResult {
+  pid: number | null;
+  kind: string;
+  signal: string | null;
+  timedOut: boolean;
+}
+
+export interface PtyOptions {
+  cols?: number;
+  rows?: number;
+  cwd?: string;
+  user?: string | number;
+  term?: string;
+  command?: string;
+  detachable?: boolean;
+  sessionId?: string;
+  includeToken?: boolean;
+}
+
+export interface PtyHandle {
+  pid: number | null;
+  pts: string | null;
+  cols: number;
+  rows: number;
+  sessionId?: string | null;
+  output: ReadableStream<Uint8Array>;
+  write(data: string | Uint8Array): Promise<void>;
+  resize(cols: number, rows: number): void;
+  kill(signal?: string): void;
+  close(): Promise<void>;
+  ended: Promise<{ kind: string; code?: number; signal?: string }>;
+}
+
+export interface PtyClient {
+  ws: WebSocket;
+  ready: Promise<{ type: "ready"; pid: number | null; pts: string | null; cols: number; rows: number; sessionId: string | null; detachable: boolean }>;
+  write(data: string | Uint8Array): void;
+  resize(cols: number, rows: number): void;
+  signal(signal?: string): void;
+  close(code?: number, reason?: string): void;
+  onData(fn: (bytes: Uint8Array, text: string) => void): () => void;
+  onExit(fn: (info: { type: "exit"; kind: string; code: number | null; signal: string | null }) => void): () => void;
+}
+
 export interface FileEntry {
   name: string;
   path: string;
@@ -155,6 +208,16 @@ export class SandboxManager {
   get(sandboxId: string): SandboxInfo;
   list(filter?: { tenantId?: string; status?: string }): SandboxInfo[];
   exec(sandboxId: string, command: string, opts?: ExecOptions): Promise<ExecResult>;
+  spawnStream(sandboxId: string, command: string, opts?: ExecOptions): Promise<{
+    pid: number | null;
+    stdout: ReadableStream<Uint8Array>;
+    stderr: ReadableStream<Uint8Array>;
+    kill(signal?: string): void;
+    close(): Promise<void>;
+    ended: Promise<{ kind: string; code?: number; signal?: string }>;
+  }>;
+  spawnPty(sandboxId: string, opts?: PtyOptions): Promise<PtyHandle>;
+  attachPty(sandboxId: string, sessionId: string, opts?: { cols?: number; rows?: number }): Promise<PtyHandle>;
   writeFile(sandboxId: string, filePath: string, content: string | Buffer): Promise<{ path: string; bytes: number }>;
   readFile(sandboxId: string, filePath: string): Promise<string>;
   listFiles(sandboxId: string, dirPath?: string): Promise<FileEntry[]>;
@@ -298,7 +361,10 @@ export class McpServer {
 export class Sandbox {
   id: string;
   info: SandboxInfo | null;
-  commands: { run(command: string, opts?: ExecOptions): Promise<ExecResult> };
+  commands: {
+    run(command: string, opts?: ExecOptions): Promise<ExecResult>;
+    stream(command: string, opts?: StreamExecOptions): Promise<StreamExecResult>;
+  };
   files: {
     write(filePath: string, content: string): Promise<{ path: string; bytes: number }>;
     read(filePath: string): Promise<string>;
@@ -313,5 +379,7 @@ export class Sandbox {
   pause(): Promise<SandboxInfo>;
   resume(): Promise<SandboxInfo>;
   kill(): Promise<{ id: string; status: "stopped" }>;
+  ptyUrl(opts?: PtyOptions): string;
+  connectPty(opts?: PtyOptions & { WebSocketImpl?: typeof WebSocket }): PtyClient;
   previewFetch(port: number, reqPath?: string): Promise<Response>;
 }

@@ -197,6 +197,7 @@ export class SandboxManager {
       _vm: vm,
       _mountsObj: resolvedMounts,
       _netBackend: meshAllocation ? meshAllocation.netBackend : null,
+      _activePtys: new Set(),
     };
 
     this._sandboxes.set(id, record);
@@ -263,6 +264,35 @@ export class SandboxManager {
     });
   }
 
+  async spawnStream(sandboxId, command, opts = {}) {
+    const rec = this._require(sandboxId, ["running"]);
+    rec.lastActiveAt = Date.now();
+    return rec._vm.spawnStream(command, opts.args || [], {
+      ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      ...(opts.user !== undefined ? { user: opts.user } : {}),
+      ...(opts.env ? { env: opts.env } : {}),
+      ...(opts.input !== undefined ? { input: opts.input } : {}),
+    });
+  }
+
+  async spawnPty(sandboxId, opts = {}) {
+    const rec = this._require(sandboxId, ["running"]);
+    rec.lastActiveAt = Date.now();
+    const pty = await rec._vm.spawnPty(opts);
+    rec._activePtys.add(pty);
+    pty.ended.finally(() => rec._activePtys.delete(pty)).catch(() => {});
+    return pty;
+  }
+
+  async attachPty(sandboxId, sessionId, opts = {}) {
+    const rec = this._require(sandboxId, ["running"]);
+    rec.lastActiveAt = Date.now();
+    const pty = await rec._vm.attachPty(sessionId, opts);
+    rec._activePtys.add(pty);
+    pty.ended.finally(() => rec._activePtys.delete(pty)).catch(() => {});
+    return pty;
+  }
+
   async writeFile(sandboxId, filePath, content, opts = {}) {
     const rec = this._require(sandboxId, ["running"]);
     rec.lastActiveAt = Date.now();
@@ -296,11 +326,22 @@ export class SandboxManager {
   async pause(sandboxId) {
     const rec = this._require(sandboxId, ["running"]);
     this.mesh.detachVm(sandboxId);
+    if (rec._activePtys) {
+      for (const pty of Array.from(rec._activePtys)) {
+        if (!pty.sessionId) {
+          await pty.close().catch(() => {});
+          rec._activePtys.delete(pty);
+        }
+      }
+    }
     const rawSnapshot = await rec._vm.snapshot();
     const saved = await this.snapshots.save(rawSnapshot, {
       sandboxId,
       tenantId: rec.tenantId,
     });
+    if (rec._activePtys) {
+      rec._activePtys.clear();
+    }
     await rec._vm.destroy();
     rec._vm = null;
     rec.status = "paused";
@@ -344,6 +385,12 @@ export class SandboxManager {
   async kill(sandboxId) {
     const rec = this._require(sandboxId);
     this.mesh.releasePeer(sandboxId);
+    if (rec._activePtys) {
+      for (const pty of Array.from(rec._activePtys)) {
+        await pty.close().catch(() => {});
+      }
+      rec._activePtys.clear();
+    }
     if (rec._vm) {
       await rec._vm.destroy();
       rec._vm = null;

@@ -3,9 +3,21 @@ import http from "node:http";
 import { PolicyDeniedError, SandboxError } from "../core/errors.js";
 import { McpServer } from "../mcp/server.js";
 import { renderPlaygroundHtml } from "./playground.js";
+import { acceptWebSocketUpgrade, rejectUpgrade } from "./ws.js";
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_PREVIEW_BYTES = 10 * 1024 * 1024;
+const SSE_HEARTBEAT_MS = 15_000;
+const MIN_COLS = 10;
+const MAX_COLS = 500;
+const MIN_ROWS = 4;
+const MAX_ROWS = 200;
+
+function clampInt(raw, fallback, min, max) {
+  const n = Number.parseInt(String(raw ?? ""), 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
 const STRIPPED_PREVIEW_HEADERS = new Set([
   "set-cookie",
   "transfer-encoding",
@@ -83,7 +95,8 @@ function sendJson(res, statusCode, payload) {
  * - DELETE /v1/sandboxes/:id
  * - POST   /v1/sandboxes/:id/pause
  * - POST   /v1/sandboxes/:id/resume
- * - POST   /v1/sandboxes/:id/commands
+ * - POST   /v1/sandboxes/:id/commands             (JSON or SSE via Accept: text/event-stream)
+ * - GET    /v1/sandboxes/:id/pty                  (WebSocket Upgrade: full-duplex Linux PTY)
  * - POST   /v1/sandboxes/:id/files/write
  * - GET    /v1/sandboxes/:id/files/read?path=...
  * - GET    /v1/sandboxes/:id/files/list?path=...
@@ -243,6 +256,159 @@ export function createSandboxServer({
           if (!body.command || typeof body.command !== "string") {
             throw new SandboxError("Field 'command' is required", "INVALID_ARGUMENT", 400);
           }
+          const wantsSse = (req.headers.accept || "").includes("text/event-stream");
+          if (wantsSse) {
+            const sbxInfo = manager.get(id);
+            if (sbxInfo.status !== "running") {
+              throw new SandboxError(
+                `Sandbox '${id}' is '${sbxInfo.status}'; resume it before executing commands`,
+                "INVALID_SANDBOX_STATE",
+                409
+              );
+            }
+            const startedAt = Date.now();
+            const timeoutMs =
+              typeof body.timeoutMs === "number" && body.timeoutMs > 0
+                ? Math.min(body.timeoutMs, 600_000)
+                : 30_000;
+            const proc = await manager.spawnStream(id, body.command, {
+              args: body.args,
+              cwd: body.cwd,
+              user: body.user,
+              env: body.env,
+              input: body.input,
+            });
+
+            res.writeHead(200, {
+              "content-type": "text/event-stream; charset=utf-8",
+              "cache-control": "no-cache, no-transform",
+              connection: "keep-alive",
+              "x-accel-buffering": "no",
+            });
+
+            let finished = false;
+            let timedOut = false;
+            let clientAborted = false;
+
+            const sendEvent = (event, data) => {
+              if (res.writableEnded || res.destroyed) return;
+              res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+            };
+
+            const heartbeat = setInterval(() => {
+              if (!res.writableEnded && !res.destroyed) {
+                res.write(": ping\n\n");
+              }
+            }, SSE_HEARTBEAT_MS);
+            if (typeof heartbeat.unref === "function") heartbeat.unref();
+
+            const timer = setTimeout(() => {
+              if (finished) return;
+              timedOut = true;
+              sendEvent("error", {
+                code: "COMMAND_TIMEOUT",
+                message: `Command exceeded timeout of ${timeoutMs}ms`,
+              });
+              try {
+                proc.kill("SIGKILL");
+              } catch {
+                // ignore
+              }
+              proc.close().catch(() => {});
+            }, timeoutMs);
+            if (typeof timer.unref === "function") timer.unref();
+
+            res.on("close", () => {
+              if (!finished && !res.writableEnded) {
+                clientAborted = true;
+                try {
+                  proc.kill("SIGKILL");
+                } catch {
+                  // ignore
+                }
+                proc.close().catch(() => {});
+              }
+            });
+
+            sendEvent("init", {
+              pid: proc.pid ?? null,
+              command: body.command,
+              args: body.args || [],
+              startedAt,
+            });
+
+            const pumpStream = async (readable, eventName) => {
+              if (!readable) return;
+              const reader = readable.getReader();
+              const decoder = new TextDecoder();
+              try {
+                while (true) {
+                  const { done, value } = await reader.read();
+                  if (done) break;
+                  if (value && value.length > 0) {
+                    const text = decoder.decode(value, { stream: true });
+                    if (text) {
+                      sendEvent(eventName, { text, timestamp: Date.now() });
+                    }
+                  }
+                }
+                const tail = decoder.decode();
+                if (tail) {
+                  sendEvent(eventName, { text: tail, timestamp: Date.now() });
+                }
+              } catch {
+                // Stream cancelled on abort/timeout
+              } finally {
+                try {
+                  reader.releaseLock();
+                } catch {
+                  // ignore
+                }
+              }
+            };
+
+            try {
+              const [, , endInfo] = await Promise.all([
+                pumpStream(proc.stdout, "stdout"),
+                pumpStream(proc.stderr, "stderr"),
+                proc.ended,
+              ]);
+              finished = true;
+              const endKind = endInfo?.type || endInfo?.kind || "exit";
+              const exitCode =
+                endKind === "exit"
+                  ? (endInfo?.code ?? 0)
+                  : timedOut
+                    ? 124
+                    : 128;
+              if (!clientAborted) {
+                sendEvent("exit", {
+                  exitCode,
+                  kind: endKind,
+                  signal: endKind === "signal" ? (endInfo?.signal ?? null) : null,
+                  timedOut,
+                  durationMs: Date.now() - startedAt,
+                });
+              }
+            } catch (err) {
+              finished = true;
+              if (!clientAborted) {
+                sendEvent("error", {
+                  code: err?.code || "COMMAND_STREAM_ERROR",
+                  message: err?.message || String(err),
+                });
+              }
+            } finally {
+              finished = true;
+              clearInterval(heartbeat);
+              clearTimeout(timer);
+              if (!res.writableEnded && !res.destroyed) {
+                res.end();
+              }
+            }
+            return;
+          }
+
           const result = await manager.exec(id, body.command, {
             args: body.args,
             cwd: body.cwd,
@@ -361,6 +527,184 @@ export function createSandboxServer({
       return sendJson(res, 500, {
         error: { code: "INTERNAL_ERROR", message: err?.message || "Unexpected server error" },
       });
+    }
+  });
+
+  // WebSocket Upgrade: interactive full-duplex PTY terminal
+  // GET /v1/sandboxes/:id/pty?cols=80&rows=24&cwd=...&user=...&term=...&command=...&detachable=false&sessionId=...&token=...
+  server.on("upgrade", async (req, socket, head) => {
+    try {
+      const parsedUrl = new URL(req.url || "/", "http://localhost");
+      const match = parsedUrl.pathname.match(/^\/v1\/sandboxes\/([^/]+)\/pty$/);
+      if (!match) {
+        return rejectUpgrade(socket, 404, `WebSocket route ${parsedUrl.pathname} not found`);
+      }
+
+      if (apiKey) {
+        const tokenParam = parsedUrl.searchParams.get("token");
+        const headerOk = verifyBearerToken(req.headers.authorization, apiKey);
+        const queryOk = tokenParam ? verifyBearerToken(`Bearer ${tokenParam}`, apiKey) : false;
+        if (!headerOk && !queryOk) {
+          return rejectUpgrade(socket, 401, "Missing or invalid Bearer token");
+        }
+      }
+
+      const id = decodeURIComponent(match[1]);
+      let sbxInfo;
+      try {
+        sbxInfo = manager.get(id);
+      } catch (err) {
+        return rejectUpgrade(socket, err?.statusCode || 404, err?.message || `Sandbox '${id}' not found`);
+      }
+      if (sbxInfo.status !== "running") {
+        return rejectUpgrade(
+          socket,
+          409,
+          `Sandbox '${id}' is '${sbxInfo.status}'; resume it before opening a PTY`
+        );
+      }
+
+      const cols = clampInt(parsedUrl.searchParams.get("cols"), 80, MIN_COLS, MAX_COLS);
+      const rows = clampInt(parsedUrl.searchParams.get("rows"), 24, MIN_ROWS, MAX_ROWS);
+      const cwd = parsedUrl.searchParams.get("cwd") || undefined;
+      const user = parsedUrl.searchParams.get("user") || undefined;
+      const term = parsedUrl.searchParams.get("term") || "xterm-256color";
+      const command = parsedUrl.searchParams.get("command") || undefined;
+      const detachable =
+        parsedUrl.searchParams.get("detachable") === "true" ||
+        parsedUrl.searchParams.get("detachable") === "1";
+      const sessionId = parsedUrl.searchParams.get("sessionId") || undefined;
+
+      let pty;
+      try {
+        pty = sessionId
+          ? await manager.attachPty(id, sessionId, { cols, rows })
+          : await manager.spawnPty(id, { command, cols, rows, cwd, user, term, detachable });
+      } catch (err) {
+        return rejectUpgrade(socket, err?.statusCode || 500, err?.message || "Failed to spawn PTY");
+      }
+
+      const ws = acceptWebSocketUpgrade(req, socket, head);
+      if (!ws) {
+        if (!detachable) pty.close().catch(() => {});
+        return;
+      }
+
+      ws.on("error", () => {});
+
+      const ptsLabel =
+        typeof pty.pts === "number" ? `/dev/pts/${pty.pts}` : (pty.pts ?? null);
+
+      ws.sendText(
+        JSON.stringify({
+          type: "ready",
+          pid: pty.pid ?? null,
+          pts: ptsLabel,
+          cols: pty.cols ?? cols,
+          rows: pty.rows ?? rows,
+          sessionId: pty.sessionId ?? null,
+          detachable: Boolean(detachable || sessionId),
+        })
+      );
+
+      let ptyExited = false;
+      let writeChain = Promise.resolve();
+      const enqueueWrite = (data) => {
+        writeChain = writeChain
+          .then(() => pty.write(data))
+          .catch(() => {});
+      };
+
+      ws.on("message", ({ isBinary, data }) => {
+        if (ptyExited) return;
+        if (isBinary) {
+          enqueueWrite(data);
+          return;
+        }
+        try {
+          const msg = JSON.parse(data);
+          if (msg && typeof msg === "object") {
+            if (msg.type === "input" && typeof msg.data === "string") {
+              enqueueWrite(msg.data);
+              return;
+            }
+            if (msg.type === "resize") {
+              const nextCols = clampInt(msg.cols, cols, MIN_COLS, MAX_COLS);
+              const nextRows = clampInt(msg.rows, rows, MIN_ROWS, MAX_ROWS);
+              pty.resize(nextCols, nextRows);
+              return;
+            }
+            if (msg.type === "signal") {
+              pty.kill(msg.signal || "SIGINT");
+              return;
+            }
+            if (msg.type === "ping") {
+              ws.sendText(JSON.stringify({ type: "pong", ts: Date.now() }));
+              return;
+            }
+          }
+        } catch {
+          // Treat plain non-JSON text frames as raw terminal input
+        }
+        enqueueWrite(data);
+      });
+
+      const outputReader = pty.output ? pty.output.getReader() : null;
+      if (outputReader) {
+        (async () => {
+          try {
+            while (true) {
+              const { done, value } = await outputReader.read();
+              if (done || ws.closed) break;
+              if (value && value.length > 0) {
+                ws.sendBinary(value);
+              }
+            }
+          } catch {
+            // Cancelled on close
+          } finally {
+            try {
+              outputReader.releaseLock();
+            } catch {
+              // ignore
+            }
+          }
+        })();
+      }
+
+      pty.ended
+        .then((endInfo) => {
+          ptyExited = true;
+          if (!ws.closed) {
+            const endKind = endInfo?.type || endInfo?.kind || "exit";
+            ws.sendText(
+              JSON.stringify({
+                type: "exit",
+                kind: endKind,
+                code: endKind === "exit" ? (endInfo?.code ?? 0) : null,
+                signal: endKind === "signal" ? (endInfo?.signal ?? null) : null,
+              })
+            );
+            ws.close(1000, "pty ended");
+          }
+        })
+        .catch(() => {
+          ptyExited = true;
+          if (!ws.closed) ws.close(1011, "pty error");
+        });
+
+      ws.on("close", () => {
+        if (outputReader) {
+          outputReader.cancel().catch(() => {});
+        }
+        if (!ptyExited && !detachable && !sessionId) {
+          pty.close().catch(() => {});
+        }
+      });
+    } catch (err) {
+      if (!socket.destroyed) {
+        rejectUpgrade(socket, 500, err?.message || "Unexpected WebSocket upgrade error");
+      }
     }
   });
 

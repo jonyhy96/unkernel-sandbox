@@ -85,9 +85,21 @@ const sandbox = await Sandbox.create({
   memoryMiB: 128,
 });
 
-// Execute shell commands
+// Execute shell commands (one-shot JSON or real-time SSE stream)
 const exec = await sandbox.commands.run("uname -a");
 console.log(exec.stdout);
+
+await sandbox.commands.stream("for i in 1 2 3; do echo tick $i; sleep 0.2; done", {
+  onStdout: (chunk) => process.stdout.write(chunk),
+});
+
+// Attach an interactive full-duplex Linux PTY over WebSocket
+const pty = sandbox.connectPty({ cols: 120, rows: 36 });
+pty.onData((_bytes, text) => process.stdout.write(text));
+await pty.ready;
+pty.write("uname -a\n");
+pty.resize(140, 40);
+pty.close();
 
 // Read & write workspace files
 await sandbox.files.write("/workspace/hello.py", "print('hello from unkernel')\n");
@@ -121,11 +133,13 @@ Connect any MCP-compatible AI Agent directly to `unkernel-sandbox` over **stdio*
 
 Or proxy stdio MCP to a remote Kubernetes cluster service (`--url http://unkernel-sandbox.default.svc`), or point HTTP MCP clients straight to `POST http://<host>:8080/mcp`.
 
-### 5. One-Shot CLI
+### 5. CLI & Interactive Terminal (`usbx shell`)
 
 ```bash
 node ./bin/unkernel-sandbox.js run "uname -a"
 node ./bin/unkernel-sandbox.js ps --url http://127.0.0.1:8080
+node ./bin/unkernel-sandbox.js exec <sandbox-id> "for i in 1 2 3; do echo \$i; sleep 0.3; done" --stream
+node ./bin/unkernel-sandbox.js shell <sandbox-id> --url http://127.0.0.1:8080
 ```
 
 ---
@@ -144,7 +158,8 @@ node ./bin/unkernel-sandbox.js ps --url http://127.0.0.1:8080
 | `/v1/sandboxes/:id` | `GET` / `DELETE` | Inspect or destroy sandbox |
 | `/v1/sandboxes/:id/pause` | `POST` | Snapshot memory/CPU state and release VM memory |
 | `/v1/sandboxes/:id/resume` | `POST` | Restore sandbox from saved snapshot |
-| `/v1/sandboxes/:id/commands` | `POST` | Run shell command (`command`, `cwd`, `env`, `input`, `timeoutMs`) |
+| `/v1/sandboxes/:id/commands` | `POST` | Run shell command (returns JSON, or real-time SSE `init`/`stdout`/`stderr`/`exit` when `Accept: text/event-stream`) |
+| `/v1/sandboxes/:id/pty` | `GET` (`WS`) | Full-duplex WebSocket PTY (`/dev/pts`) with binary I/O, JSON `resize` (`SIGWINCH`), `signal`, `detachable`/`sessionId` |
 | `/v1/sandboxes/:id/files/write` | `POST` | Write file inside sandbox |
 | `/v1/sandboxes/:id/files/read` | `GET` | Read file (`?path=/workspace/...`) |
 | `/v1/sandboxes/:id/files/list` | `GET` | List directory entries (`?path=/workspace`) |

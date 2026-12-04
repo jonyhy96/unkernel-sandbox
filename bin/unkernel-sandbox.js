@@ -59,7 +59,15 @@ Usage:
     --backend <auto|unkernel|mock>           Local backend when --url is omitted
   usbx run "<command>" [--image alpine]      Run a one-shot command in an ephemeral sandbox
   usbx ps [--url http://127.0.0.1:8080]      List sandboxes on a running server
-  usbx exec <id> "<command>" [--url ...]     Execute a command in an existing sandbox
+  usbx exec <id> "<command>" [--stream]      Execute a command in an existing sandbox (SSE with --stream)
+  usbx shell <id> [options]                  Attach an interactive WebSocket PTY terminal
+    --url <http://127.0.0.1:8080>            Target server URL (env: UNKERNEL_SANDBOX_URL)
+    --api-key <token>                        Optional Bearer token (env: UNKERNEL_SANDBOX_API_KEY)
+    --cwd <path>                             Initial working directory
+    --user <name|uid>                        Guest user
+    --command <shell>                        Shell binary (default: /bin/sh)
+    --detachable                             Keep PTY session alive across disconnects / pause-resume
+    --session-id <id>                        Re-attach to an existing detachable PTY session
 `);
 }
 
@@ -158,8 +166,9 @@ async function cmdServe(flags) {
 
   const shutdown = async () => {
     console.log("\n[unkernel-sandbox] shutting down...");
-    server.close();
     await manager.close();
+    server.close();
+    if (typeof server.closeAllConnections === "function") server.closeAllConnections();
     process.exit(0);
   };
   process.on("SIGINT", shutdown);
@@ -200,17 +209,117 @@ async function cmdExec(flags, positional) {
   const [id, ...cmdParts] = positional;
   const command = cmdParts.join(" ");
   if (!id || !command) {
-    console.error("Usage: usbx exec <sandbox-id> \"<command>\"");
+    console.error("Usage: usbx exec <sandbox-id> \"<command>\" [--stream]");
     process.exit(1);
   }
   const sbx = await Sandbox.connect(id, {
     baseUrl: flags.url,
     apiKey: flags["api-key"],
   });
+  if (flags.stream) {
+    const res = await sbx.commands.stream(command, {
+      onStdout: (chunk) => process.stdout.write(chunk),
+      onStderr: (chunk) => process.stderr.write(chunk),
+      onError: (err) => process.stderr.write(`\n[stream error] ${err.message}\n`),
+    });
+    process.exit(res.exitCode ?? 0);
+  }
   const res = await sbx.commands.run(command);
   if (res.stdout) process.stdout.write(res.stdout);
   if (res.stderr) process.stderr.write(res.stderr);
   process.exit(res.exitCode);
+}
+
+async function cmdShell(flags, positional) {
+  const [id] = positional;
+  if (!id) {
+    console.error("Usage: usbx shell <sandbox-id> [--url http://127.0.0.1:8080]");
+    process.exit(1);
+  }
+  const sbx = await Sandbox.connect(id, {
+    baseUrl: flags.url,
+    apiKey: flags["api-key"],
+  });
+
+  const cols = process.stdout.columns || 80;
+  const rows = process.stdout.rows || 24;
+  const pty = sbx.connectPty({
+    cols,
+    rows,
+    cwd: flags.cwd,
+    user: flags.user,
+    term: process.env.TERM || "xterm-256color",
+    command: flags.command,
+    detachable: Boolean(flags.detachable),
+    sessionId: flags["session-id"],
+  });
+
+  const isTty = Boolean(process.stdin.isTTY);
+  let restored = false;
+  let exitCode = 0;
+
+  const restoreTty = () => {
+    if (restored) return;
+    restored = true;
+    if (isTty) {
+      try {
+        process.stdin.setRawMode(false);
+      } catch {
+        // ignore
+      }
+    }
+    process.stdin.pause();
+  };
+
+  pty.onData((bytes) => {
+    process.stdout.write(Buffer.from(bytes));
+  });
+
+  pty.onExit((info) => {
+    exitCode = typeof info.code === "number" ? info.code : 0;
+  });
+
+  try {
+    const ready = await pty.ready;
+    if (ready.detachable && ready.sessionId) {
+      process.stderr.write(
+        `[usbx] attached to ${id} (${ready.pts || "pty"}, pid=${ready.pid}, sessionId=${ready.sessionId})\r\n`
+      );
+    }
+  } catch (err) {
+    console.error(`[usbx] failed to attach PTY: ${err.message}`);
+    process.exit(1);
+  }
+
+  if (isTty) {
+    process.stdin.setRawMode(true);
+  }
+  process.stdin.resume();
+
+  const onStdinData = (chunk) => {
+    if (pty.ws.readyState === 1) {
+      pty.ws.send(chunk);
+    }
+  };
+  const onResize = () => {
+    if (pty.ws.readyState === 1) {
+      pty.resize(process.stdout.columns || 80, process.stdout.rows || 24);
+    }
+  };
+
+  process.stdin.on("data", onStdinData);
+  process.stdout.on("resize", onResize);
+
+  await new Promise((resolve) => {
+    pty.ws.addEventListener("close", () => {
+      process.stdin.off("data", onStdinData);
+      process.stdout.off("resize", onResize);
+      restoreTty();
+      resolve();
+    });
+  });
+
+  process.exit(exitCode);
 }
 
 async function cmdMcp(flags) {
@@ -259,6 +368,9 @@ switch (cmd) {
     break;
   case "exec":
     await cmdExec(flags, positional);
+    break;
+  case "shell":
+    await cmdShell(flags, positional);
     break;
   default:
     printHelp();

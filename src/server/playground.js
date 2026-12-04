@@ -380,6 +380,59 @@ export function renderPlaygroundHtml() {
     .term-ok { color: var(--ok); }
     .term-meta { color: var(--muted); font-size: 11px; }
 
+    .mode-switch {
+      display: inline-flex;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 2px;
+      gap: 2px;
+    }
+    .mode-btn {
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--muted);
+      padding: 4px 10px;
+      font-size: 12px;
+      border-radius: 6px;
+    }
+    .mode-btn.active {
+      background: rgba(56, 189, 248, 0.16);
+      border-color: rgba(56, 189, 248, 0.45);
+      color: var(--accent);
+    }
+
+    .pty-screen {
+      flex: 1 1 auto;
+      min-height: 240px;
+      overflow-y: auto;
+      background: #05080f;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      line-height: 1.48;
+      white-space: pre-wrap;
+      word-break: break-word;
+      outline: none;
+      cursor: text;
+    }
+    .pty-screen:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.18);
+    }
+    .pty-cursor {
+      display: inline-block;
+      width: 7px;
+      height: 14px;
+      background: var(--accent);
+      vertical-align: -2px;
+      margin-left: 1px;
+      opacity: 0.85;
+    }
+    .hidden { display: none !important; }
+
     .files-split {
       flex: 1 1 auto;
       min-height: 0;
@@ -580,19 +633,45 @@ export function renderPlaygroundHtml() {
       <!-- Terminal Tab -->
       <div id="tab-terminal" class="panel-view active">
         <div class="row">
-          <span class="term-meta">Presets:</span>
-          <button class="sm preset-cmd" data-cmd="uname -a">uname -a</button>
-          <button class="sm preset-cmd" data-cmd="id && pwd && ls -la">id &amp; ls</button>
-          <button class="sm preset-cmd" data-cmd="echo hello-unkernel > demo.txt && cat demo.txt">write &amp; cat</button>
-          <button class="sm preset-cmd" data-cmd="cat /etc/os-release 2>/dev/null || ls /">os-release</button>
-          <button class="sm preset-cmd" data-cmd="env">env</button>
+          <div class="mode-switch" role="group" aria-label="Terminal mode">
+            <button id="modeSseBtn" type="button" class="mode-btn active">Streaming Exec (SSE)</button>
+            <button id="modePtyBtn" type="button" class="mode-btn">Live PTY (WebSocket)</button>
+          </div>
+          <span id="ptyStatusBadge" class="badge muted hidden">pty: disconnected</span>
+          <div id="ssePresets" class="row" style="gap: 6px">
+            <button class="sm preset-cmd" data-cmd="uname -a">uname -a</button>
+            <button class="sm preset-cmd" data-cmd="id && pwd && ls -la">id &amp; ls</button>
+            <button class="sm preset-cmd" data-cmd="for i in 1 2 3 4 5; do echo tick $i; sleep 0.25; done">stream ticks</button>
+            <button class="sm preset-cmd" data-cmd="cat /etc/os-release 2>/dev/null || ls /">os-release</button>
+          </div>
+          <div id="ptyControls" class="row hidden" style="gap: 6px">
+            <button id="ptyConnectBtn" type="button" class="sm primary">Connect PTY</button>
+            <button id="ptyDisconnectBtn" type="button" class="sm danger" disabled>Disconnect</button>
+            <button id="ptyCtrlCBtn" type="button" class="sm" disabled title="Send SIGINT (Ctrl+C)">Ctrl+C</button>
+            <button id="ptyCtrlDBtn" type="button" class="sm" disabled title="Send EOF (Ctrl+D)">Ctrl+D</button>
+            <select id="ptySizeSelect" style="padding: 4px 8px; font-size: 12px; font-family: var(--mono)">
+              <option value="80x24">80×24</option>
+              <option value="100x30" selected>100×30</option>
+              <option value="120x36">120×36</option>
+            </select>
+          </div>
           <button class="sm" id="clearTermBtn" style="margin-left: auto">Clear</button>
         </div>
+
+        <!-- Streaming Exec (SSE) View -->
         <div id="termLog" class="term-log"></div>
         <form id="cmdForm" class="row">
           <input id="cwdInput" type="text" value="" placeholder="Default cwd (image home)" style="width: 190px; font-family: var(--mono)" title="Optional working directory (leave empty for image default)" />
-          <input id="cmdInput" class="grow" type="text" placeholder="Enter Linux command (ArrowUp/Down for history)..." style="font-family: var(--mono)" autocomplete="off" />
-          <button id="runCmdBtn" type="submit" class="primary">Run</button>
+          <input id="cmdInput" class="grow" type="text" placeholder="Enter Linux command — streams live via SSE (ArrowUp/Down for history)..." style="font-family: var(--mono)" autocomplete="off" />
+          <button id="abortCmdBtn" type="button" class="danger hidden">Abort</button>
+          <button id="runCmdBtn" type="submit" class="primary">Run (SSE)</button>
+        </form>
+
+        <!-- Live WebSocket PTY View -->
+        <div id="ptyScreen" class="pty-screen hidden" tabindex="0" aria-label="Interactive PTY terminal">Click "Connect PTY" to attach an interactive Linux /dev/pts shell over WebSocket. Click inside this terminal to type directly (supports Ctrl+C, Tab, Arrow keys, Resize).</div>
+        <form id="ptyInputForm" class="row hidden">
+          <input id="ptySendInput" class="grow" type="text" placeholder="Type command + Enter (or click inside terminal above for raw keystrokes)..." style="font-family: var(--mono)" autocomplete="off" />
+          <button id="ptySendBtn" type="submit" class="primary" disabled>Send Line</button>
         </form>
       </div>
 
@@ -681,12 +760,20 @@ export function renderPlaygroundHtml() {
     const state = {
       selectedId: null,
       activeTab: "terminal",
+      termMode: "sse",
       sandboxes: [],
       termBySandbox: Object.create(null),
       cmdHistory: [],
       cmdHistoryIdx: -1,
       selectedFilePath: null,
       stats: null,
+      activeCmdAbort: null,
+      pty: {
+        ws: null,
+        sandboxId: null,
+        buffer: "",
+        decoder: null,
+      },
     };
 
     const $ = (id) => document.getElementById(id);
@@ -775,6 +862,9 @@ export function renderPlaygroundHtml() {
 
     function selectSandbox(id) {
       const changed = state.selectedId !== id;
+      if (changed && state.pty.ws && state.pty.sandboxId !== id) {
+        disconnectPty();
+      }
       state.selectedId = id;
       state.selectedFilePath = null;
       renderSandboxes();
@@ -901,12 +991,14 @@ export function renderPlaygroundHtml() {
       if (btn) btn.disabled = true;
       try {
         if (act === "pause") {
+          if (state.pty.sandboxId === id) disconnectPty();
           await api("POST", "/v1/sandboxes/" + encodeURIComponent(id) + "/pause");
           toast("Paused " + id + " (snapshot saved)", "ok");
         } else if (act === "resume") {
           await api("POST", "/v1/sandboxes/" + encodeURIComponent(id) + "/resume");
           toast("Resumed " + id, "ok");
         } else if (act === "kill") {
+          if (state.pty.sandboxId === id) disconnectPty();
           await api("DELETE", "/v1/sandboxes/" + encodeURIComponent(id));
           delete state.termBySandbox[id];
           toast("Killed " + id, "ok");
@@ -959,8 +1051,306 @@ export function renderPlaygroundHtml() {
 
     $("refreshBtn").addEventListener("click", refresh);
     $("clearTermBtn").addEventListener("click", () => {
-      state.termBySandbox[state.selectedId || "__none__"] = [];
-      renderTerminal();
+      if (state.termMode === "pty") {
+        state.pty.buffer = "";
+        renderPtyScreen();
+      } else {
+        state.termBySandbox[state.selectedId || "__none__"] = [];
+        renderTerminal();
+      }
+    });
+
+    function setTermMode(mode) {
+      state.termMode = mode;
+      const isPty = mode === "pty";
+      $("modeSseBtn").classList.toggle("active", !isPty);
+      $("modePtyBtn").classList.toggle("active", isPty);
+      $("ssePresets").classList.toggle("hidden", isPty);
+      $("termLog").classList.toggle("hidden", isPty);
+      $("cmdForm").classList.toggle("hidden", isPty);
+      $("ptyControls").classList.toggle("hidden", !isPty);
+      $("ptyStatusBadge").classList.toggle("hidden", !isPty);
+      $("ptyScreen").classList.toggle("hidden", !isPty);
+      $("ptyInputForm").classList.toggle("hidden", !isPty);
+      if (isPty) $("ptyScreen").focus();
+    }
+
+    $("modeSseBtn").addEventListener("click", () => setTermMode("sse"));
+    $("modePtyBtn").addEventListener("click", () => setTermMode("pty"));
+
+    // --- Live WebSocket PTY Terminal ---
+    function parsePtySize() {
+      const parts = ($("ptySizeSelect").value || "100x30").split("x");
+      return { cols: Number(parts[0]) || 100, rows: Number(parts[1]) || 30 };
+    }
+
+    function updatePtyUi(connected, label = "pty: disconnected", badgeCls = "muted") {
+      $("ptyStatusBadge").textContent = label;
+      $("ptyStatusBadge").className = "badge " + badgeCls + (state.termMode === "pty" ? "" : " hidden");
+      $("ptyConnectBtn").disabled = connected;
+      $("ptyDisconnectBtn").disabled = !connected;
+      $("ptyCtrlCBtn").disabled = !connected;
+      $("ptyCtrlDBtn").disabled = !connected;
+      $("ptySendBtn").disabled = !connected;
+    }
+
+    function applyPtyChunk(rawChunk) {
+      // Strip OSC sequences (\x1b]...(\x07|\x1b\\)) and non-SGR CSI/ESC sequences while keeping SGR colors
+      const cleaned = rawChunk
+        .replace(/\\x1b\\][^\\x07\\x1b]*(?:\\x07|\\x1b\\\\)/g, "")
+        .replace(/\\x1b\\[[0-9;?]*[A-LN-Za-ln-z]/g, "")
+        .replace(/\\r\\n/g, "\\n");
+
+      let buf = state.pty.buffer;
+      for (let i = 0; i < cleaned.length; i++) {
+        const ch = cleaned[i];
+        if (ch === "\\b" || ch === "\\x7f") {
+          if (buf.length > 0 && buf[buf.length - 1] !== "\\n") {
+            buf = buf.slice(0, -1);
+          }
+        } else if (ch === "\\r") {
+          const lastNl = buf.lastIndexOf("\\n");
+          buf = lastNl === -1 ? "" : buf.slice(0, lastNl + 1);
+        } else {
+          buf += ch;
+        }
+      }
+      // Keep last 64KB of terminal scrollback
+      if (buf.length > 65536) buf = buf.slice(-65536);
+      state.pty.buffer = buf;
+      renderPtyScreen();
+    }
+
+    const ANSI_COLORS = {
+      30: "#64748b", 31: "#f87171", 32: "#34d399", 33: "#fbbf24",
+      34: "#60a5fa", 35: "#c084fc", 36: "#22d3ee", 37: "#e2e8f0",
+      90: "#94a3b8", 91: "#fca5a5", 92: "#6ee7b7", 93: "#fde68a",
+      94: "#93c5fd", 95: "#d8b4fe", 96: "#67e8f9", 97: "#ffffff",
+    };
+
+    function renderPtyScreen() {
+      const el = $("ptyScreen");
+      el.innerHTML = "";
+      const text = state.pty.buffer;
+      const re = /\\x1b\\[([0-9;]*)m/g;
+      let lastIdx = 0;
+      let curColor = null;
+      let curBold = false;
+      let match;
+
+      const pushSegment = (seg) => {
+        if (!seg) return;
+        if (!curColor && !curBold) {
+          el.appendChild(document.createTextNode(seg));
+        } else {
+          const span = document.createElement("span");
+          if (curColor) span.style.color = curColor;
+          if (curBold) span.style.fontWeight = "700";
+          span.textContent = seg;
+          el.appendChild(span);
+        }
+      };
+
+      while ((match = re.exec(text)) !== null) {
+        pushSegment(text.slice(lastIdx, match.index));
+        const codes = (match[1] || "0").split(";").map((n) => Number.parseInt(n, 10) || 0);
+        for (const c of codes) {
+          if (c === 0) {
+            curColor = null;
+            curBold = false;
+          } else if (c === 1) {
+            curBold = true;
+          } else if (c === 22) {
+            curBold = false;
+          } else if (c === 39) {
+            curColor = null;
+          } else if (ANSI_COLORS[c]) {
+            curColor = ANSI_COLORS[c];
+          }
+        }
+        lastIdx = re.lastIndex;
+      }
+      pushSegment(text.slice(lastIdx));
+
+      if (state.pty.ws && state.pty.ws.readyState === WebSocket.OPEN) {
+        const cursor = document.createElement("span");
+        cursor.className = "pty-cursor";
+        el.appendChild(cursor);
+      }
+      el.scrollTop = el.scrollHeight;
+    }
+
+    function disconnectPty() {
+      if (state.pty.ws) {
+        try {
+          state.pty.ws.close(1000, "user disconnect");
+        } catch {
+          // ignore
+        }
+        state.pty.ws = null;
+      }
+      state.pty.sandboxId = null;
+      updatePtyUi(false, "pty: disconnected", "muted");
+    }
+
+    function connectPty() {
+      const sbx = getSelectedSandbox();
+      if (!sbx) {
+        toast("Create or select a sandbox first", "err");
+        return;
+      }
+      if (sbx.status !== "running") {
+        toast("Sandbox is paused — resume it first", "err");
+        return;
+      }
+      disconnectPty();
+
+      const { cols, rows } = parsePtySize();
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const url = new URL(proto + "//" + location.host + "/v1/sandboxes/" + encodeURIComponent(sbx.id) + "/pty");
+      url.searchParams.set("cols", String(cols));
+      url.searchParams.set("rows", String(rows));
+      const cwd = $("cwdInput").value.trim();
+      if (cwd) url.searchParams.set("cwd", cwd);
+      const apiKey = $("apiKeyInput").value.trim();
+      if (apiKey) url.searchParams.set("token", apiKey);
+
+      state.pty.buffer = "";
+      state.pty.decoder = new TextDecoder();
+      state.pty.sandboxId = sbx.id;
+      updatePtyUi(false, "pty: connecting...", "warn");
+
+      const ws = new WebSocket(url.toString());
+      ws.binaryType = "arraybuffer";
+      state.pty.ws = ws;
+
+      ws.addEventListener("message", (ev) => {
+        if (typeof ev.data === "string") {
+          let msg;
+          try {
+            msg = JSON.parse(ev.data);
+          } catch {
+            return;
+          }
+          if (msg.type === "ready") {
+            updatePtyUi(
+              true,
+              "pty: " + (msg.pts || "pts") + " · pid " + (msg.pid ?? "?") + " · " + msg.cols + "×" + msg.rows,
+              "ok"
+            );
+            toast("PTY attached (" + (msg.pts || "shell") + ")", "ok");
+            $("ptyScreen").focus();
+            renderPtyScreen();
+          } else if (msg.type === "exit") {
+            applyPtyChunk("\\n[PTY exited: code=" + (msg.code ?? "null") + (msg.signal ? ", signal=" + msg.signal : "") + "]\\n");
+          }
+        } else {
+          const text = state.pty.decoder.decode(new Uint8Array(ev.data), { stream: true });
+          applyPtyChunk(text);
+        }
+      });
+
+      ws.addEventListener("error", () => {
+        toast("PTY WebSocket connection error", "err");
+        updatePtyUi(false, "pty: error", "err");
+      });
+
+      ws.addEventListener("close", () => {
+        if (state.pty.ws === ws) {
+          state.pty.ws = null;
+          state.pty.sandboxId = null;
+          updatePtyUi(false, "pty: disconnected", "muted");
+          renderPtyScreen();
+        }
+      });
+    }
+
+    function sendPtyInput(data) {
+      if (!state.pty.ws || state.pty.ws.readyState !== WebSocket.OPEN) return;
+      state.pty.ws.send(JSON.stringify({ type: "input", data }));
+    }
+
+    $("ptyConnectBtn").addEventListener("click", connectPty);
+    $("ptyDisconnectBtn").addEventListener("click", disconnectPty);
+    $("ptyCtrlCBtn").addEventListener("click", () => {
+      if (state.pty.ws && state.pty.ws.readyState === WebSocket.OPEN) {
+        sendPtyInput("\\x03");
+        $("ptyScreen").focus();
+      }
+    });
+    $("ptyCtrlDBtn").addEventListener("click", () => {
+      if (state.pty.ws && state.pty.ws.readyState === WebSocket.OPEN) {
+        sendPtyInput("\\x04");
+        $("ptyScreen").focus();
+      }
+    });
+    $("ptySizeSelect").addEventListener("change", () => {
+      if (state.pty.ws && state.pty.ws.readyState === WebSocket.OPEN) {
+        const { cols, rows } = parsePtySize();
+        state.pty.ws.send(JSON.stringify({ type: "resize", cols, rows }));
+        toast("Resized PTY to " + cols + "×" + rows, "ok");
+      }
+    });
+
+    $("ptyScreen").addEventListener("keydown", (e) => {
+      if (!state.pty.ws || state.pty.ws.readyState !== WebSocket.OPEN) return;
+      if (e.metaKey) return;
+      if (e.ctrlKey && e.key.length === 1) {
+        const code = e.key.toLowerCase().charCodeAt(0) - 96;
+        if (code >= 1 && code <= 26) {
+          e.preventDefault();
+          sendPtyInput(String.fromCharCode(code));
+          return;
+        }
+      }
+      const keyMap = {
+        Enter: "\\r",
+        Backspace: "\\x7f",
+        Tab: "\\t",
+        Escape: "\\x1b",
+        ArrowUp: "\\x1b[A",
+        ArrowDown: "\\x1b[B",
+        ArrowRight: "\\x1b[C",
+        ArrowLeft: "\\x1b[D",
+        Home: "\\x1b[H",
+        End: "\\x1b[F",
+        Delete: "\\x1b[3~",
+      };
+      if (keyMap[e.key]) {
+        e.preventDefault();
+        sendPtyInput(keyMap[e.key]);
+      } else if (e.key.length === 1 && !e.altKey) {
+        e.preventDefault();
+        sendPtyInput(e.key);
+      }
+    });
+
+    $("ptyScreen").addEventListener("paste", (e) => {
+      if (!state.pty.ws || state.pty.ws.readyState !== WebSocket.OPEN) return;
+      const text = e.clipboardData?.getData("text/plain");
+      if (text) {
+        e.preventDefault();
+        sendPtyInput(text);
+      }
+    });
+
+    $("ptyInputForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      if (!state.pty.ws || state.pty.ws.readyState !== WebSocket.OPEN) {
+        toast("Connect PTY first", "err");
+        return;
+      }
+      const val = $("ptySendInput").value;
+      $("ptySendInput").value = "";
+      sendPtyInput(val + "\\r");
+    });
+
+    // --- Streaming Exec (SSE) ---
+    $("abortCmdBtn").addEventListener("click", () => {
+      if (state.activeCmdAbort) {
+        state.activeCmdAbort.abort();
+        toast("Aborted streaming command", "warn");
+      }
     });
 
     async function runCommand(cmd) {
@@ -978,23 +1368,108 @@ export function renderPlaygroundHtml() {
       const cwd = $("cwdInput").value.trim();
       appendTerm((cwd || "~") + " $ " + cmd, "term-cmd", sbx.id);
       $("runCmdBtn").disabled = true;
+      $("abortCmdBtn").classList.remove("hidden");
+      const ac = new AbortController();
+      state.activeCmdAbort = ac;
+
+      const entries = getTermEntries(sbx.id);
+      const outEntry = { cls: "", text: "" };
+      const errEntry = { cls: "term-err", text: "" };
+      let outNode = null;
+      let errNode = null;
+
+      const ensureNode = (entry, cls) => {
+        if (!entries.includes(entry)) entries.push(entry);
+        if (sbx.id !== state.selectedId) return null;
+        const el = $("termLog");
+        const div = document.createElement("div");
+        div.className = "term-line " + cls;
+        el.appendChild(div);
+        return div;
+      };
+
       try {
-        const res = await api("POST", "/v1/sandboxes/" + encodeURIComponent(sbx.id) + "/commands", {
-          command: cmd,
-          ...(cwd ? { cwd } : {}),
+        const res = await fetch("/v1/sandboxes/" + encodeURIComponent(sbx.id) + "/commands", {
+          method: "POST",
+          headers: authHeaders({ "Content-Type": "application/json", Accept: "text/event-stream" }),
+          body: JSON.stringify({ command: cmd, ...(cwd ? { cwd } : {}) }),
+          signal: ac.signal,
         });
-        if (res.stdout) appendTerm(res.stdout.replace(/\\n$/, ""), "", sbx.id);
-        if (res.stderr) appendTerm(res.stderr.replace(/\\n$/, ""), "term-err", sbx.id);
-        appendTerm(
-          "[exit " + res.exitCode + " · " + res.durationMs + "ms]",
-          res.exitCode === 0 ? "term-meta" : "term-err",
-          sbx.id
-        );
+
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          throw new Error((data?.error?.code || "HTTP_" + res.status) + ": " + (data?.error?.message || "Command failed"));
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+
+        const handleSse = (frame) => {
+          let evType = "message";
+          const dataLines = [];
+          for (const line of frame.split(/\\r?\\n/)) {
+            if (!line || line.startsWith(":")) continue;
+            if (line.startsWith("event:")) evType = line.slice(6).trim();
+            else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+          }
+          if (dataLines.length === 0) return;
+          let payload;
+          try {
+            payload = JSON.parse(dataLines.join("\\n"));
+          } catch {
+            return;
+          }
+          if (evType === "stdout") {
+            outEntry.text += payload.text || "";
+            if (!outNode) outNode = ensureNode(outEntry, "");
+            if (outNode) {
+              outNode.textContent = outEntry.text.replace(/\\n$/, "");
+              $("termLog").scrollTop = $("termLog").scrollHeight;
+            }
+          } else if (evType === "stderr") {
+            errEntry.text += payload.text || "";
+            if (!errNode) errNode = ensureNode(errEntry, "term-err");
+            if (errNode) {
+              errNode.textContent = errEntry.text.replace(/\\n$/, "");
+              $("termLog").scrollTop = $("termLog").scrollHeight;
+            }
+          } else if (evType === "error") {
+            appendTerm("[stream error] " + (payload.message || payload.code || "error"), "term-err", sbx.id);
+          } else if (evType === "exit") {
+            appendTerm(
+              "[exit " + payload.exitCode + " · " + payload.durationMs + "ms" + (payload.timedOut ? " · timed out" : "") + "]",
+              payload.exitCode === 0 ? "term-meta" : "term-err",
+              sbx.id
+            );
+          }
+        };
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let idx;
+          while ((idx = buffer.search(/\\r?\\n\\r?\\n/)) !== -1) {
+            const frame = buffer.slice(0, idx);
+            const sep = buffer.slice(idx).startsWith("\\r\\n\\r\\n") ? 4 : 2;
+            buffer = buffer.slice(idx + sep);
+            if (frame.trim()) handleSse(frame);
+          }
+        }
+        buffer += decoder.decode();
+        if (buffer.trim()) handleSse(buffer);
       } catch (err) {
-        appendTerm(err.message, "term-err", sbx.id);
-        toast(err.message, "err");
+        if (err.name === "AbortError") {
+          appendTerm("[aborted by client]", "term-meta", sbx.id);
+        } else {
+          appendTerm(err.message, "term-err", sbx.id);
+          toast(err.message, "err");
+        }
       } finally {
+        state.activeCmdAbort = null;
         $("runCmdBtn").disabled = false;
+        $("abortCmdBtn").classList.add("hidden");
       }
     }
 

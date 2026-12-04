@@ -4,7 +4,9 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
+  createSandboxServer,
   detectJspiSupport,
+  Sandbox,
   SandboxManager,
   SnapshotStore,
   UnkernelBackend,
@@ -168,6 +170,77 @@ describe("Live: Real pithings/unkernel Linux 7.x Wasm VM", { skip: !liveEnabled 
       await Promise.all([manager.kill(serverSbx.id), manager.kill(clientSbx.id)]);
     } finally {
       await manager.close();
+    }
+  });
+
+  it("streams real-time SSE chunks and runs an interactive WebSocket PTY with real Linux stty resize on Alpine", async () => {
+    const manager = new SandboxManager({
+      backend: new UnkernelBackend({ defaultDistro: "alpine", defaultMemoryMiB: 128 }),
+    });
+    const server = createSandboxServer({ manager, apiKey: "live-pty-token" });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address();
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      const sbx = await Sandbox.create({
+        baseUrl,
+        apiKey: "live-pty-token",
+        image: "alpine",
+        memoryMiB: 128,
+      });
+
+      // 1. Live incremental SSE streaming (must receive multiple chunks over time)
+      const chunks = [];
+      const streamRes = await sbx.commands.stream(
+        "for i in 1 2 3; do echo tick-$i; sleep 0.15; done",
+        {
+          onStdout: (text) => chunks.push({ text, ts: Date.now() }),
+        }
+      );
+      assert.equal(streamRes.exitCode, 0);
+      assert.match(streamRes.stdout, /tick-1[\s\S]*tick-2[\s\S]*tick-3/);
+      assert.ok(chunks.length >= 2, `Expected incremental SSE chunks, got ${chunks.length}`);
+
+      // 2. Live WebSocket PTY backed by real Linux /dev/pts with stty size resize verification
+      const pty = sbx.connectPty({ cols: 80, rows: 24 });
+      let termOut = "";
+      pty.onData((_b, text) => {
+        termOut += text;
+      });
+      const exitPromise = new Promise((resolve) => pty.onExit(resolve));
+
+      const ready = await pty.ready;
+      assert.match(String(ready.pts || ""), /pts/);
+
+      const waitFor = async (substr, timeoutMs = 6000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (!termOut.includes(substr) && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        assert.ok(termOut.includes(substr), `Timed out waiting for '${substr}' in PTY output:\n${termOut}`);
+      };
+
+      // Verify initial Linux uname over PTY
+      pty.write("uname -sr\n");
+      await waitFor("Linux 7.");
+
+      // Resize PTY to 120x40 and verify inside guest kernel via `stty size` -> "40 120"
+      pty.resize(120, 40);
+      await new Promise((r) => setTimeout(r, 100));
+      pty.write("stty size\n");
+      await waitFor("40 120");
+
+      // Clean exit
+      pty.write("exit 0\n");
+      const exitInfo = await exitPromise;
+      assert.equal(exitInfo.code, 0);
+
+      await sbx.kill();
+    } finally {
+      await manager.close();
+      if (typeof server.closeAllConnections === "function") server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
     }
   });
 });

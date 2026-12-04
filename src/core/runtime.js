@@ -326,6 +326,60 @@ class UnkernelVMHandle {
     return this._vm.connect(port, opts);
   }
 
+  async spawnStream(command, args = [], opts = {}) {
+    if (typeof this._vm.spawn !== "function") {
+      throw new BackendUnavailableError("Installed unkernel instance does not support vm.spawn()");
+    }
+    const spawnOpts = {
+      pty: false,
+      ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      ...(opts.user !== undefined ? { user: opts.user } : {}),
+      ...(opts.env ? { env: opts.env } : {}),
+    };
+    const proc =
+      args && args.length > 0
+        ? await this._vm.spawn(command, args, spawnOpts)
+        : await this._vm.spawn("sh", ["-c", command], spawnOpts);
+
+    if (opts.input !== undefined && proc.stdin) {
+      const writer = proc.stdin.getWriter();
+      writer
+        .write(opts.input)
+        .then(() => writer.close())
+        .catch(() => {});
+    } else if (proc.stdin) {
+      proc.stdin.close().catch(() => {});
+    }
+
+    return proc;
+  }
+
+  async spawnPty(opts = {}) {
+    if (typeof this._vm.spawn !== "function") {
+      throw new BackendUnavailableError("Installed unkernel instance does not support vm.spawn()");
+    }
+    const cols = Math.max(20, Math.min(500, Number(opts.cols) || 80));
+    const rows = Math.max(5, Math.min(200, Number(opts.rows) || 24));
+    const ptyOpts = {
+      pty: true,
+      cols,
+      rows,
+      term: opts.term || "xterm-256color",
+      ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      ...(opts.user !== undefined ? { user: opts.user } : {}),
+      ...(opts.env ? { env: opts.env } : {}),
+      ...(opts.detachable ? { detachable: true } : {}),
+    };
+    return this._vm.spawn(opts.command || undefined, opts.args || undefined, ptyOpts);
+  }
+
+  async attachPty(sessionId, opts = {}) {
+    if (typeof this._vm.attach !== "function") {
+      throw new BackendUnavailableError("Installed unkernel instance does not support vm.attach()");
+    }
+    return this._vm.attach(sessionId, opts);
+  }
+
   async fetch(port, reqPath = "/", init = {}) {
     if (typeof this._vm.fetch !== "function") {
       throw new BackendUnavailableError("Installed unkernel instance does not support vm.fetch()");
@@ -666,7 +720,10 @@ class MockVMHandle {
       }
       case "sleep": {
         const secs = Number.parseFloat(rest[0] || "0");
-        await new Promise((r) => setTimeout(r, Math.max(0, secs * 1000)));
+        await new Promise((r) => {
+          const t = setTimeout(r, Math.max(0, secs * 1000));
+          if (typeof t.unref === "function") t.unref();
+        });
         return { stdout: "", stderr: "", exitCode: 0 };
       }
       case "exit":
@@ -678,6 +735,170 @@ class MockVMHandle {
           exitCode: 127,
         };
     }
+  }
+
+  async spawnStream(command, args = [], opts = {}) {
+    const encoder = new TextEncoder();
+    let killed = false;
+    let resolveEnd;
+    const ended = new Promise((r) => {
+      resolveEnd = r;
+    });
+
+    const self = this;
+    let stdoutCtrl;
+    let stderrCtrl;
+    const stdout = new ReadableStream({
+      start(c) {
+        stdoutCtrl = c;
+      },
+    });
+    const stderr = new ReadableStream({
+      start(c) {
+        stderrCtrl = c;
+      },
+    });
+
+    const closeStreams = () => {
+      try { stdoutCtrl.close(); } catch {}
+      try { stderrCtrl.close(); } catch {}
+    };
+
+    (async () => {
+      try {
+        const res = await self.exec(command, args, opts);
+        if (!killed) {
+          if (res.stdout) stdoutCtrl.enqueue(encoder.encode(res.stdout));
+          if (res.stderr) stderrCtrl.enqueue(encoder.encode(res.stderr));
+        }
+        closeStreams();
+        resolveEnd(
+          killed ? { type: "signal", signal: 9, coreDumped: false } : { type: "exit", code: res.exitCode }
+        );
+      } catch {
+        closeStreams();
+        resolveEnd({ type: "closed" });
+      }
+    })();
+
+    return {
+      pid: 1001,
+      exitCode: null,
+      stdout,
+      stderr,
+      kill() {
+        killed = true;
+        closeStreams();
+        resolveEnd({ type: "signal", signal: 9, coreDumped: false });
+      },
+      async close() {
+        killed = true;
+        closeStreams();
+        resolveEnd({ type: "closed" });
+      },
+      ended,
+    };
+  }
+
+  async spawnPty(opts = {}) {
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    let cols = Number(opts.cols) || 80;
+    let rows = Number(opts.rows) || 24;
+    let closed = false;
+    let lineBuf = "";
+    let outCtrl;
+    let resolveEnd;
+    const ended = new Promise((r) => {
+      resolveEnd = r;
+    });
+    const self = this;
+    const cwd = opts.cwd || this._defaultCwd();
+    const promptStr = () => `${cwd} $ `;
+
+    const output = new ReadableStream({
+      start(c) {
+        outCtrl = c;
+        c.enqueue(encoder.encode(`unkernel-mock pty (${self.distro})\r\n${promptStr()}`));
+      },
+    });
+
+    const emitOut = (text) => {
+      if (closed) return;
+      try {
+        outCtrl.enqueue(encoder.encode(text));
+      } catch {}
+    };
+
+    return {
+      pid: 1002,
+      pts: 0,
+      get cols() {
+        return cols;
+      },
+      get rows() {
+        return rows;
+      },
+      sessionId: opts.detachable ? `mock_pty_${randomUUID().slice(0, 8)}` : undefined,
+      output,
+      async write(data) {
+        if (closed) return;
+        const text = typeof data === "string" ? data : decoder.decode(data);
+        for (const ch of text) {
+          if (ch === "\x03") {
+            lineBuf = "";
+            emitOut(`^C\r\n${promptStr()}`);
+          } else if (ch === "\x04") {
+            closed = true;
+            emitOut("\r\nlogout\r\n");
+            try { outCtrl.close(); } catch {}
+            resolveEnd({ type: "exit", code: 0 });
+            return;
+          } else if (ch === "\r" || ch === "\n") {
+            const cmd = lineBuf.trim();
+            lineBuf = "";
+            emitOut("\r\n");
+            if (cmd === "exit") {
+              closed = true;
+              try { outCtrl.close(); } catch {}
+              resolveEnd({ type: "exit", code: 0 });
+              return;
+            }
+            if (cmd) {
+              const res = await self.exec(cmd, [], { cwd, env: opts.env });
+              if (res.stdout) emitOut(res.stdout.replace(/\n/g, "\r\n"));
+              if (res.stderr) emitOut(res.stderr.replace(/\n/g, "\r\n"));
+            }
+            emitOut(promptStr());
+          } else if (ch === "\x7f" || ch === "\b") {
+            if (lineBuf.length > 0) {
+              lineBuf = lineBuf.slice(0, -1);
+              emitOut("\b \b");
+            }
+          } else {
+            lineBuf += ch;
+            emitOut(ch);
+          }
+        }
+      },
+      resize(c, r) {
+        cols = c;
+        rows = r;
+      },
+      kill() {
+        if (closed) return;
+        closed = true;
+        try { outCtrl.close(); } catch {}
+        resolveEnd({ type: "signal", signal: 15, coreDumped: false });
+      },
+      async close() {
+        if (closed) return;
+        closed = true;
+        try { outCtrl.close(); } catch {}
+        resolveEnd({ type: "closed" });
+      },
+      ended,
+    };
   }
 
   async fetch(port, reqPath = "/") {
