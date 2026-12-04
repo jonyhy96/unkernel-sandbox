@@ -2,6 +2,9 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { PolicyDeniedError } from "../core/errors.js";
 
+/** Non-serializable symbol proving a hostPath mount passed MountGuard validation. */
+export const MOUNT_GUARD_APPROVED = Symbol("unkernel.mountGuardApproved");
+
 /**
  * Protects host-side S3 FUSE CSI mount roots (e.g. /mnt/s3-csi/<tenantId>/...)
  * before exposing a subdirectory into unkernel via 9p mount.
@@ -59,6 +62,7 @@ export class MountGuard {
       hostPath: targetReal,
       readOnly: this.readOnly,
       tenantId,
+      [MOUNT_GUARD_APPROVED]: true,
     };
   }
 }

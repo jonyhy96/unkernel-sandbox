@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 import {
+  PolicyDeniedError,
   QuotaExceededError,
   SandboxNotFoundError,
   SandboxStateError,
 } from "./errors.js";
 import { SnapshotStore, WarmPool } from "./pool.js";
 import { normalizeNetworkSpec, SandboxMesh } from "../security/mesh.js";
+import { MOUNT_GUARD_APPROVED } from "../storage/mount-guard.js";
 
 /**
  * Manages the full lifecycle of unkernel-based sandboxes:
@@ -77,11 +79,25 @@ export class SandboxManager {
     const resolvedMounts = this.defaultMounts ? { ...this.defaultMounts } : {};
     if (spec.mounts) {
       for (const [guestPath, mountSpec] of Object.entries(spec.mounts)) {
-        if (typeof mountSpec === "string" && this.mountGuard) {
+        if (typeof mountSpec === "string") {
+          if (!this.mountGuard) {
+            throw new PolicyDeniedError(
+              "Host directory mounts are disabled (no MountGuard configured)",
+              { guestPath }
+            );
+          }
           resolvedMounts[guestPath] = await this.mountGuard.resolveTenantPath(
             tenantId,
             mountSpec
           );
+        } else if (mountSpec && typeof mountSpec === "object" && "hostPath" in mountSpec) {
+          if (mountSpec[MOUNT_GUARD_APPROVED] !== true) {
+            throw new PolicyDeniedError(
+              "Unverified hostPath mount rejected; host mounts must pass through MountGuard",
+              { guestPath }
+            );
+          }
+          resolvedMounts[guestPath] = mountSpec;
         } else {
           resolvedMounts[guestPath] = mountSpec;
         }
@@ -90,7 +106,7 @@ export class SandboxManager {
 
     let restoreSnapshot = undefined;
     if (spec.snapshotId) {
-      const snap = this.snapshots.get(spec.snapshotId);
+      const snap = await this.snapshots.get(spec.snapshotId);
       if (!snap) {
         throw new SandboxNotFoundError(spec.snapshotId);
       }
@@ -249,7 +265,7 @@ export class SandboxManager {
     const rec = this._require(sandboxId, ["running"]);
     this.mesh.detachVm(sandboxId);
     const rawSnapshot = await rec._vm.snapshot();
-    const saved = this.snapshots.save(rawSnapshot, {
+    const saved = await this.snapshots.save(rawSnapshot, {
       sandboxId,
       tenantId: rec.tenantId,
     });
@@ -265,7 +281,7 @@ export class SandboxManager {
    */
   async resume(sandboxId) {
     const rec = this._require(sandboxId, ["paused"]);
-    const snap = this.snapshots.get(rec.snapshotId);
+    const snap = await this.snapshots.get(rec.snapshotId);
     if (!snap) {
       throw new SandboxNotFoundError(rec.snapshotId);
     }
@@ -278,13 +294,18 @@ export class SandboxManager {
       net: rec._netBackend || undefined,
       restore: snap,
     });
+    const oldSnapshotId = rec.snapshotId;
     vm.id = rec.id;
     rec._vm = vm;
     if (rec._netBackend) {
       this.mesh.attachVm(rec.id, vm);
     }
     rec.status = "running";
+    rec.snapshotId = null;
     rec.lastActiveAt = Date.now();
+    if (oldSnapshotId) {
+      await this.snapshots.delete(oldSnapshotId);
+    }
     return this._publicView(rec);
   }
 
@@ -296,7 +317,7 @@ export class SandboxManager {
       rec._vm = null;
     }
     if (rec.snapshotId) {
-      this.snapshots.delete(rec.snapshotId);
+      await this.snapshots.delete(rec.snapshotId);
     }
     rec.status = "stopped";
     this._sandboxes.delete(sandboxId);
@@ -332,6 +353,7 @@ export class SandboxManager {
       maxSandboxes: this.maxSandboxes,
       warmPool: this.warmPool.stats(),
       snapshots: this.snapshots.list().length,
+      snapshotStore: this.snapshots.stats(),
     };
   }
 
@@ -340,6 +362,7 @@ export class SandboxManager {
     for (const id of Array.from(this._sandboxes.keys())) {
       await this.kill(id).catch(() => {});
     }
+    await this.snapshots.clear();
     await this.warmPool.drain();
   }
 }

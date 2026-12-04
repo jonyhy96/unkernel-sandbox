@@ -6,7 +6,9 @@ metadata:
     app.kubernetes.io/name: unkernel-sandbox
     app.kubernetes.io/component: worker
 spec:
-  replicas: 2
+  # Single replica by default because active VMs live in worker Pod memory.
+  # For multi-replica scaling, use the Sidecar or StatefulSet+Router pattern (see docs/kubernetes.md).
+  replicas: 1
   selector:
     matchLabels:
       app.kubernetes.io/name: unkernel-sandbox
@@ -40,6 +42,8 @@ spec:
             - "unkernel"
             - "--max-sandboxes"
             - "32"
+            - "--snapshot-dir"
+            - "/tmp/unkernel-snapshots"
             - "--prewarm"
             - "2"
             # Uncomment when mounting S3 FUSE CSI volume below:

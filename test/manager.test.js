@@ -1,12 +1,17 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import {
   ExecutionTimeoutError,
   InMemoryS3Client,
   MockBackend,
+  PolicyDeniedError,
   QuotaExceededError,
   S3VirtualFs,
   SandboxManager,
+  SnapshotStore,
 } from "../src/index.js";
 
 describe("Core: SandboxManager lifecycle, WarmPool, Snapshots, S3 mounts", () => {
@@ -70,6 +75,44 @@ describe("Core: SandboxManager lifecycle, WarmPool, Snapshots, S3 mounts", () =>
       );
     } finally {
       await manager.close();
+    }
+  });
+
+  it("blocks forged hostPath mounts and enforces disk-backed SnapshotStore quotas", async () => {
+    const snapDir = await fs.mkdtemp(path.join(os.tmpdir(), "usbx-snap-"));
+    const snapshots = new SnapshotStore({ dir: snapDir, maxTotalBytes: 600 });
+    const manager = new SandboxManager({ backend: new MockBackend(), snapshots });
+    try {
+      // Direct forged hostPath object without MountGuard symbol is rejected
+      await assert.rejects(
+        () => manager.create({ mounts: { "/mnt/etc": { hostPath: "/etc" } } }),
+        PolicyDeniedError
+      );
+
+      const sbx = await manager.create({ image: "alpine" });
+      await manager.writeFile(sbx.id, "small.txt", "ok");
+      const paused = await manager.pause(sbx.id);
+      assert.equal(snapshots.stats().storage, "disk");
+
+      // Snapshot file exists on disk and is deleted on kill
+      const filesBefore = await fs.readdir(snapDir);
+      assert.equal(filesBefore.length, 1);
+
+      const resumed = await manager.resume(sbx.id);
+      assert.equal(resumed.status, "running");
+      assert.equal(await manager.readFile(sbx.id, "small.txt"), "ok");
+
+      // Quota exceeded when snapshot exceeds maxTotalBytes (256 bytes)
+      await manager.writeFile(sbx.id, "big.txt", "x".repeat(400));
+      await assert.rejects(() => manager.pause(sbx.id), QuotaExceededError);
+
+      await manager.kill(sbx.id);
+      const filesAfter = await fs.readdir(snapDir);
+      assert.equal(filesAfter.length, 0);
+      assert.ok(paused.snapshotId);
+    } finally {
+      await manager.close();
+      await fs.rm(snapDir, { recursive: true, force: true });
     }
   });
 });

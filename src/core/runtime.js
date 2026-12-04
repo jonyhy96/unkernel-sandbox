@@ -190,7 +190,11 @@ export class UnkernelBackend {
     };
 
     if (config.restore) {
-      createOpts.restore = config.restore.payload ?? config.restore;
+      const raw = config.restore.payload ?? config.restore;
+      createOpts.restore =
+        raw instanceof Uint8Array && typeof mod.decodeSnapshot === "function"
+          ? mod.decodeSnapshot(raw)
+          : raw;
     }
 
     const vm = await mod.createKernel(createOpts);
@@ -199,6 +203,7 @@ export class UnkernelBackend {
     return new UnkernelVMHandle({
       id: config.id || randomUUID(),
       vm,
+      mod,
       distro: typeof distroSpec === "string" ? distroSpec : distroSpec?.name || "custom",
       memoryMiB,
       cpus,
@@ -208,10 +213,11 @@ export class UnkernelBackend {
 }
 
 class UnkernelVMHandle {
-  constructor({ id, vm, distro, memoryMiB, cpus, bootTimeMs }) {
+  constructor({ id, vm, mod, distro, memoryMiB, cpus, bootTimeMs }) {
     this.id = id;
     this.backend = "unkernel";
     this._vm = vm;
+    this._mod = mod;
     this.distro = distro;
     this.memoryMiB = memoryMiB;
     this.cpus = cpus;
@@ -332,15 +338,19 @@ class UnkernelVMHandle {
     if (typeof this._vm.snapshot !== "function") {
       throw new BackendUnavailableError("Installed unkernel instance does not support vm.snapshot()");
     }
-    const data = await this._vm.snapshot({ stop: true });
+    const raw = await this._vm.snapshot({ stop: true });
     this.closed = true;
+    const encoded =
+      typeof this._mod?.encodeSnapshot === "function"
+        ? this._mod.encodeSnapshot(raw)
+        : raw;
     return {
       format: "unkernel-snapshot-v1",
       distro: this.distro,
       cpus: this.cpus,
       memoryMiB: this.memoryMiB,
-      payload: data,
-      sizeBytes: data?.memory?.byteLength ?? data?.byteLength ?? 0,
+      payload: encoded,
+      sizeBytes: encoded?.byteLength ?? encoded?.length ?? 0,
     };
   }
 

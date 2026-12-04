@@ -39,6 +39,22 @@ describe("Server & SDK: OpenSandbox-compatible HTTP + SSE integration", () => {
       const unauth = await fetch(`${baseUrl}/v1/sandboxes`);
       assert.equal(unauth.status, 401);
 
+      // Arbitrary hostPath mount injection via HTTP API must be rejected (403 POLICY_DENIED)
+      const pwnMount = await fetch(`${baseUrl}/v1/sandboxes`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer test-secret-token",
+        },
+        body: JSON.stringify({
+          image: "alpine",
+          mounts: { "/mnt/pwn": { hostPath: "/proc/self", readOnly: false } },
+        }),
+      });
+      assert.equal(pwnMount.status, 403);
+      const pwnBody = await pwnMount.json();
+      assert.equal(pwnBody.error.code, "POLICY_DENIED");
+
       // Healthz & Web Playground stay accessible for probes and interactive UI
       const health = await (await fetch(`${baseUrl}/healthz`)).json();
       assert.equal(health.status, "ok");

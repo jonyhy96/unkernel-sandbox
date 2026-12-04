@@ -1,5 +1,5 @@
 import http from "node:http";
-import { SandboxError } from "../core/errors.js";
+import { PolicyDeniedError, SandboxError } from "../core/errors.js";
 import { McpServer } from "../mcp/server.js";
 import { renderPlaygroundHtml } from "./playground.js";
 
@@ -128,6 +128,29 @@ export function createSandboxServer({
 
       if (pathname === "/v1/sandboxes" && method === "POST") {
         const body = await readJsonBody(req);
+        // Strictly sanitize HTTP mounts: only relative string subpaths resolved via MountGuard are allowed
+        if (body.mounts !== undefined) {
+          if (!body.mounts || typeof body.mounts !== "object" || Array.isArray(body.mounts)) {
+            throw new SandboxError("Field 'mounts' must be a key-value map", "INVALID_ARGUMENT", 400);
+          }
+          const entries = Object.entries(body.mounts);
+          if (entries.length > 0 && !manager.mountGuard) {
+            throw new PolicyDeniedError(
+              "Host mounts are disabled on this server (configure --s3-fuse-dir to enable tenant-confined mounts)"
+            );
+          }
+          for (const [guestPath, mountSpec] of entries) {
+            if (!guestPath.startsWith("/") || guestPath.includes("..")) {
+              throw new PolicyDeniedError(`Invalid guest mount path '${guestPath}'`, { guestPath });
+            }
+            if (typeof mountSpec !== "string") {
+              throw new PolicyDeniedError(
+                "HTTP API only allows relative string subpaths in 'mounts'; object hostPath mounts are forbidden",
+                { guestPath }
+              );
+            }
+          }
+        }
         const created = await manager.create(body);
         return sendJson(res, 201, created);
       }

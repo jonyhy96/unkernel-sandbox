@@ -12,6 +12,7 @@ import {
   MountGuard,
   Sandbox,
   SandboxManager,
+  SnapshotStore,
 } from "../src/index.js";
 
 function parseArgs(argv) {
@@ -48,6 +49,8 @@ Usage:
     --max-sandboxes <128>                    Max concurrent active sandboxes
     --allow-domains <d1,d2>                  Comma-separated egress FQDN allowlist
     --s3-fuse-dir <path>                     Host S3 FUSE CSI base directory for MountGuard
+    --snapshot-dir <path>                    Disk directory for pause/resume snapshots (env: SNAPSHOT_DIR)
+    --max-snapshot-mb <512>                  Total snapshot storage cap in MiB
     --api-key <token>                        Optional Bearer token (env: SANDBOX_API_KEY)
     --prewarm <N>                            Pre-warm N alpine instances into WarmPool
   usbx mcp [options]                         Start MCP Server over stdio (JSON-RPC 2.0)
@@ -105,10 +108,18 @@ async function cmdServe(flags) {
     ? new MountGuard({ baseDir: flags["s3-fuse-dir"], readOnly: true })
     : null;
 
+  const snapshotDir = flags["snapshot-dir"] || process.env.SNAPSHOT_DIR || null;
+  const maxSnapshotMb = Number.parseInt(flags["max-snapshot-mb"] || "512", 10);
+  const snapshots = new SnapshotStore({
+    dir: snapshotDir,
+    maxTotalBytes: maxSnapshotMb * 1024 * 1024,
+  });
+
   const manager = new SandboxManager({
     backend,
     maxSandboxes,
     mountGuard,
+    snapshots,
     egressBroker,
     llmProxy,
   });

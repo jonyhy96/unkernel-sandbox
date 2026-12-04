@@ -1,8 +1,12 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import {
   detectJspiSupport,
   SandboxManager,
+  SnapshotStore,
   UnkernelBackend,
 } from "../src/index.js";
 
@@ -19,9 +23,12 @@ async function canRunLiveUnkernel() {
 const liveEnabled = await canRunLiveUnkernel();
 
 describe("Live: Real pithings/unkernel Linux 7.x Wasm VM", { skip: !liveEnabled }, () => {
-  it("boots real Linux 7.x aarch64 kernel, mounts 9p /mnt/s3 read-only, runs shell, and pauses/resumes via snapshot", async () => {
+  it("boots real Linux 7.x aarch64 kernel, mounts 9p /mnt/s3 read-only, runs shell, and pauses/resumes via disk snapshot", async () => {
+    const snapDir = await fs.mkdtemp(path.join(os.tmpdir(), "usbx-live-snap-"));
+    const snapshots = new SnapshotStore({ dir: snapDir, maxTotalBytes: 512 * 1024 * 1024 });
     const manager = new SandboxManager({
       backend: new UnkernelBackend({ defaultDistro: "base", defaultMemoryMiB: 128 }),
+      snapshots,
       defaultMounts: {
         "/mnt/s3": {
           readOnly: true,
@@ -60,14 +67,18 @@ describe("Live: Real pithings/unkernel Linux 7.x Wasm VM", { skip: !liveEnabled 
       const paused = await manager.pause(sbx.id);
       assert.equal(paused.status, "paused");
       assert.ok(paused.snapshotId);
+      // Confirm real unkernel snapshot was persisted to disk and evicted from Node heap
+      assert.equal((await fs.readdir(snapDir)).length, 1);
 
       const resumed = await manager.resume(sbx.id);
       assert.equal(resumed.status, "running");
       assert.equal(await manager.readFile(sbx.id, "state.txt"), "survived-snapshot\n");
 
       await manager.kill(sbx.id);
+      assert.equal((await fs.readdir(snapDir)).length, 0);
     } finally {
       await manager.close();
+      await fs.rm(snapDir, { recursive: true, force: true });
     }
   });
 
