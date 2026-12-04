@@ -186,7 +186,7 @@ export class UnkernelBackend {
       cpus,
       ...(distro ? { distro } : {}),
       ...(mounts ? { mounts } : {}),
-      ...(config.network ? { network: config.network } : {}),
+      ...(config.net ? { net: config.net } : {}),
     };
 
     if (config.restore) {
@@ -311,6 +311,13 @@ class UnkernelVMHandle {
         type: isDir ? "directory" : "file",
       };
     });
+  }
+
+  async connect(port, opts = {}) {
+    if (typeof this._vm.connect !== "function") {
+      throw new BackendUnavailableError("Installed unkernel instance does not support vm.connect()");
+    }
+    return this._vm.connect(port, opts);
   }
 
   async fetch(port, reqPath = "/", init = {}) {

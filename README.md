@@ -119,8 +119,9 @@ node ./bin/unkernel-sandbox.js ps --url http://127.0.0.1:8080
 | :--- | :--- | :--- |
 | `/` or `/playground` | `GET` | Interactive Web Playground UI (sandbox lifecycle, terminal, files, SSE Agent & SSRF tester) |
 | `/healthz` | `GET` | Health probe & active backend info |
-| `/v1/stats` | `GET` | Active sandboxes, warm pool hits/misses, snapshot count |
-| `/v1/sandboxes` | `POST` | Create sandbox (`image`, `tenantId`, `memoryMiB`, `cpus`, `mounts`, `ttlMs`) |
+| `/v1/stats` | `GET` | Active sandboxes, warm pool hits/misses, snapshot count, mesh peers |
+| `/v1/mesh` | `GET` | Active `SandboxMesh` virtual peers & connection ACL audit log |
+| `/v1/sandboxes` | `POST` | Create sandbox (`image`, `tenantId`, `memoryMiB`, `cpus`, `mounts`, `network`, `ttlMs`) |
 | `/v1/sandboxes` | `GET` | List sandboxes (filter by `tenantId`, `status`) |
 | `/v1/sandboxes/:id` | `GET` / `DELETE` | Inspect or destroy sandbox |
 | `/v1/sandboxes/:id/pause` | `POST` | Snapshot memory/CPU state and release VM memory |

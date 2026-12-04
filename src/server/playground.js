@@ -538,6 +538,14 @@ export function renderPlaygroundHtml() {
             Tenant ID
             <input id="tenantInput" type="text" value="default" />
           </label>
+          <label>
+            Mesh Network (opt-in)
+            <input id="netIdInput" type="text" value="" placeholder="blank = isolated" />
+          </label>
+          <label>
+            Mesh Hostname
+            <input id="netHostInput" type="text" value="" placeholder="e.g. server" />
+          </label>
         </div>
         <button id="createBtn" class="primary" style="width: 100%">+ Create Sandbox</button>
       </div>
@@ -859,8 +867,9 @@ export function renderPlaygroundHtml() {
 
         const meta = document.createElement("div");
         meta.className = "sbx-meta";
+        const netLabel = sbx.network ? " · " + sbx.network.fqdn + " (" + sbx.network.ip + ")" : "";
         meta.textContent =
-          sbx.distro + " · " + sbx.memoryMiB + "MiB · " + sbx.cpus + " vCPU · boot " + sbx.bootTimeMs + "ms";
+          sbx.distro + " · " + sbx.memoryMiB + "MiB · " + sbx.cpus + " vCPU · boot " + sbx.bootTimeMs + "ms" + netLabel;
 
         const actions = document.createElement("div");
         actions.className = "sbx-actions";
@@ -921,11 +930,14 @@ export function renderPlaygroundHtml() {
       btn.disabled = true;
       btn.textContent = "Booting...";
       try {
+        const netId = $("netIdInput").value.trim();
+        const netHost = $("netHostInput").value.trim();
         const created = await api("POST", "/v1/sandboxes", {
           image: $("distroSelect").value,
           memoryMiB: Number($("memInput").value) || 128,
           cpus: Number($("cpuInput").value) || 1,
           tenantId: $("tenantInput").value.trim() || "default",
+          ...(netId ? { network: { id: netId, ...(netHost ? { hostname: netHost } : {}) } } : {}),
         });
         state.selectedId = created.id;
         appendTerm(

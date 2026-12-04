@@ -92,6 +92,7 @@ export function createSandboxServer({
       if (pathname === "/v1/stats" && method === "GET") {
         return sendJson(res, 200, {
           ...manager.stats(),
+          meshPeers: manager.mesh ? manager.mesh.listPeers().length : 0,
           egressAllowlist: egressBroker ? egressBroker.allowlist : [],
           llmMode: agentRuntime?.llmProxy?.apiKey
             ? "upstream"
@@ -99,6 +100,16 @@ export function createSandboxServer({
               ? "custom"
               : "unconfigured",
           authRequired: Boolean(apiKey),
+        });
+      }
+
+      if (pathname === "/v1/mesh" && method === "GET") {
+        const tenantId = parsedUrl.searchParams.get("tenantId") || undefined;
+        const networkId = parsedUrl.searchParams.get("networkId") || undefined;
+        return sendJson(res, 200, {
+          domain: manager.mesh.domain,
+          peers: manager.mesh.listPeers({ tenantId, networkId }),
+          auditLog: manager.mesh.auditLog.slice(-50),
         });
       }
 

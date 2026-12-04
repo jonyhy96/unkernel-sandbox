@@ -31,6 +31,23 @@ export interface FileEntry {
   type: "file" | "directory";
 }
 
+export interface SandboxNetworkSpec {
+  id: string;
+  hostname?: string;
+  allowedPorts?: number[];
+}
+
+export interface SandboxNetworkInfo {
+  sandboxId: string;
+  tenantId: string;
+  networkId: string;
+  hostname: string;
+  fqdn: string;
+  ip: string;
+  allowedPorts: number[] | null;
+  online: boolean;
+}
+
 export interface SandboxCreateSpec {
   id?: string;
   tenantId?: string;
@@ -41,6 +58,7 @@ export interface SandboxCreateSpec {
   ttlMs?: number;
   snapshotId?: string;
   mounts?: Record<string, string | object>;
+  network?: string | SandboxNetworkSpec;
   egressPolicy?: { allowlist?: string[]; denylist?: string[] };
   metadata?: Record<string, unknown>;
 }
@@ -56,6 +74,7 @@ export interface SandboxInfo {
   bootTimeMs: number;
   fromWarmPool: boolean;
   mounts: string[];
+  network: SandboxNetworkInfo | null;
   snapshotId: string | null;
   metadata: Record<string, unknown>;
   createdAt: string;
@@ -126,9 +145,12 @@ export class SandboxManager {
     defaultCpus?: number;
     reaperIntervalMs?: number;
     mountGuard?: MountGuard | null;
+    defaultMounts?: Record<string, unknown> | null;
     egressBroker?: EgressBroker | null;
     llmProxy?: LlmProxy | null;
+    mesh?: SandboxMesh;
   });
+  mesh: SandboxMesh;
   create(spec?: SandboxCreateSpec): Promise<SandboxInfo>;
   get(sandboxId: string): SandboxInfo;
   list(filter?: { tenantId?: string; status?: string }): SandboxInfo[];
@@ -188,6 +210,18 @@ export class LlmProxy {
   });
   getUsage(sessionId: string): { promptTokens: number; completionTokens: number; totalTokens: number; calls: number };
   chat(sessionId: string, request: Record<string, unknown>): Promise<Record<string, unknown>>;
+}
+
+export function normalizeNetworkSpec(
+  spec: string | SandboxNetworkSpec | null | undefined,
+  fallbackHostname: string
+): { id: string; hostname: string; allowedPorts: number[] | null } | null;
+
+export class SandboxMesh {
+  domain: string;
+  auditLog: Array<Record<string, unknown>>;
+  constructor(options?: { domain?: string });
+  listPeers(filter?: { tenantId?: string; networkId?: string }): SandboxNetworkInfo[];
 }
 
 export class MountGuard {

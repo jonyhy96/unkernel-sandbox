@@ -88,7 +88,7 @@ export class WarmPool {
    */
   async acquire(config) {
     const hasCustomMounts = config.mounts && Object.keys(config.mounts).length > 0;
-    if (config.restore || hasCustomMounts) {
+    if (config.restore || hasCustomMounts || config.net) {
       this.metrics.misses++;
       return { vm: await this.backend.spawn(config), fromPool: false };
     }

@@ -5,6 +5,7 @@ import {
   SandboxStateError,
 } from "./errors.js";
 import { SnapshotStore, WarmPool } from "./pool.js";
+import { normalizeNetworkSpec, SandboxMesh } from "../security/mesh.js";
 
 /**
  * Manages the full lifecycle of unkernel-based sandboxes:
@@ -33,6 +34,7 @@ export class SandboxManager {
     this.defaultMounts = options.defaultMounts || null;
     this.egressBroker = options.egressBroker || null;
     this.llmProxy = options.llmProxy || null;
+    this.mesh = options.mesh || new SandboxMesh();
 
     this.snapshots = options.snapshots || new SnapshotStore();
     this.warmPool = options.warmPool || new WarmPool(this.backend);
@@ -95,15 +97,40 @@ export class SandboxManager {
       restoreSnapshot = snap;
     }
 
-    const { vm, fromPool } = await this.warmPool.acquire({
-      id,
-      distro,
-      memoryMiB,
-      cpus,
-      mounts: resolvedMounts,
-      restore: restoreSnapshot,
-    });
+    const networkSpec = normalizeNetworkSpec(spec.network, id);
+    let meshAllocation = null;
+    if (networkSpec) {
+      meshAllocation = this.mesh.allocatePeer({
+        sandboxId: id,
+        tenantId,
+        networkId: networkSpec.id,
+        hostname: networkSpec.hostname,
+        allowedPorts: networkSpec.allowedPorts,
+      });
+    }
+
+    let vm;
+    let fromPool;
+    try {
+      const acquired = await this.warmPool.acquire({
+        id,
+        distro,
+        memoryMiB,
+        cpus,
+        mounts: resolvedMounts,
+        net: meshAllocation?.netBackend,
+        restore: restoreSnapshot,
+      });
+      vm = acquired.vm;
+      fromPool = acquired.fromPool;
+    } catch (err) {
+      if (meshAllocation) this.mesh.releasePeer(id);
+      throw err;
+    }
     vm.id = id;
+    if (meshAllocation) {
+      this.mesh.attachVm(id, vm);
+    }
 
     const now = Date.now();
     const record = {
@@ -117,6 +144,7 @@ export class SandboxManager {
       bootTimeMs: vm.bootTimeMs,
       fromWarmPool: fromPool,
       mounts: Object.keys(resolvedMounts),
+      network: meshAllocation ? meshAllocation.peer : null,
       egressPolicy: spec.egressPolicy || null,
       metadata: spec.metadata || {},
       createdAt: new Date(now).toISOString(),
@@ -125,6 +153,7 @@ export class SandboxManager {
       snapshotId: null,
       _vm: vm,
       _mountsObj: resolvedMounts,
+      _netBackend: meshAllocation ? meshAllocation.netBackend : null,
     };
 
     this._sandboxes.set(id, record);
@@ -152,6 +181,7 @@ export class SandboxManager {
       bootTimeMs: rec.bootTimeMs,
       fromWarmPool: rec.fromWarmPool,
       mounts: rec.mounts,
+      network: rec.network,
       snapshotId: rec.snapshotId,
       metadata: rec.metadata,
       createdAt: rec.createdAt,
@@ -217,6 +247,7 @@ export class SandboxManager {
    */
   async pause(sandboxId) {
     const rec = this._require(sandboxId, ["running"]);
+    this.mesh.detachVm(sandboxId);
     const rawSnapshot = await rec._vm.snapshot();
     const saved = this.snapshots.save(rawSnapshot, {
       sandboxId,
@@ -244,9 +275,14 @@ export class SandboxManager {
       memoryMiB: rec.memoryMiB,
       cpus: snap.cpus ?? rec.cpus,
       mounts: rec._mountsObj,
+      net: rec._netBackend || undefined,
       restore: snap,
     });
+    vm.id = rec.id;
     rec._vm = vm;
+    if (rec._netBackend) {
+      this.mesh.attachVm(rec.id, vm);
+    }
     rec.status = "running";
     rec.lastActiveAt = Date.now();
     return this._publicView(rec);
@@ -254,6 +290,7 @@ export class SandboxManager {
 
   async kill(sandboxId) {
     const rec = this._require(sandboxId);
+    this.mesh.releasePeer(sandboxId);
     if (rec._vm) {
       await rec._vm.destroy();
       rec._vm = null;

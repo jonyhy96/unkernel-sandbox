@@ -98,4 +98,65 @@ describe("Live: Real pithings/unkernel Linux 7.x Wasm VM", { skip: !liveEnabled 
       await manager.close();
     }
   });
+
+  it("connects two Alpine sandboxes over SandboxMesh using nc (allowed port passes, blocked port denied)", async () => {
+    const manager = new SandboxManager({
+      backend: new UnkernelBackend({ defaultDistro: "alpine", defaultMemoryMiB: 128 }),
+    });
+    try {
+      const [serverSbx, clientSbx] = await Promise.all([
+        manager.create({
+          image: "alpine",
+          memoryMiB: 128,
+          network: { id: "demo-mesh", hostname: "server", allowedPorts: [9000] },
+        }),
+        manager.create({
+          image: "alpine",
+          memoryMiB: 128,
+          network: { id: "demo-mesh", hostname: "client" },
+        }),
+      ]);
+
+      assert.equal(serverSbx.network.fqdn, "server.mesh");
+      assert.equal(clientSbx.network.fqdn, "client.mesh");
+
+      // Start nc TCP listener on port 9000 inside serverSbx
+      const serverExec = manager.exec(
+        serverSbx.id,
+        'printf "PONG from server\\n" | nc -l -p 9000',
+        { timeoutMs: 10_000 }
+      );
+      await new Promise((r) => setTimeout(r, 300));
+
+      // Client connects over real Linux DNS + TCP to server.mesh:9000
+      const clientRes = await manager.exec(
+        clientSbx.id,
+        'printf "PING from client\\n" | nc -w 3 server.mesh 9000',
+        { timeoutMs: 10_000 }
+      );
+      const serverRes = await serverExec;
+
+      assert.equal(serverRes.exitCode, 0);
+      assert.equal(serverRes.stdout.trim(), "PING from client");
+      assert.equal(clientRes.exitCode, 0);
+      assert.equal(clientRes.stdout.trim(), "PONG from server");
+
+      // Disallowed port (9001) must be refused by SandboxMesh ACL
+      const blocked = await manager.exec(
+        clientSbx.id,
+        'printf "nope\\n" | nc -w 2 server.mesh 9001',
+        { timeoutMs: 10_000 }
+      );
+      assert.notEqual(blocked.exitCode, 0);
+      assert.ok(
+        manager.mesh.auditLog.some(
+          (e) => e.dstPort === 9001 && e.decision === "deny" && e.reason === "PORT_NOT_ALLOWED"
+        )
+      );
+
+      await Promise.all([manager.kill(serverSbx.id), manager.kill(clientSbx.id)]);
+    } finally {
+      await manager.close();
+    }
+  });
 });
