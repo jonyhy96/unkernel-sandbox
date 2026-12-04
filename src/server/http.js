@@ -1,5 +1,6 @@
 import http from "node:http";
 import { SandboxError } from "../core/errors.js";
+import { McpServer } from "../mcp/server.js";
 import { renderPlaygroundHtml } from "./playground.js";
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -59,6 +60,7 @@ export function createSandboxServer({
   egressBroker = null,
   apiKey = null,
 }) {
+  const mcpServer = new McpServer({ manager });
   const server = http.createServer(async (req, res) => {
     try {
       const method = req.method || "GET";
@@ -87,6 +89,17 @@ export function createSandboxServer({
             error: { code: "UNAUTHORIZED", message: "Missing or invalid Bearer token" },
           });
         }
+      }
+
+      if (pathname === "/mcp" && method === "POST") {
+        const body = await readJsonBody(req);
+        const reply = await mcpServer.handleMessage(body);
+        if (reply === null) {
+          res.writeHead(202);
+          res.end();
+          return;
+        }
+        return sendJson(res, 200, reply);
       }
 
       if (pathname === "/v1/stats" && method === "GET") {

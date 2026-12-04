@@ -281,6 +281,20 @@ export function createSandboxServer(options: {
   apiKey?: string | null;
 }): http.Server;
 
+export const MCP_TOOLS: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>;
+
+export function createRemoteManagerAdapter(options: {
+  baseUrl: string;
+  apiKey?: string | null;
+  fetchImpl?: typeof fetch;
+}): Record<string, unknown>;
+
+export class McpServer {
+  constructor(options: { manager: SandboxManager | Record<string, unknown> });
+  handleMessage(msg: Record<string, unknown>): Promise<Record<string, unknown> | null>;
+  serveStdio(input?: NodeJS.ReadableStream, output?: NodeJS.WritableStream): unknown;
+}
+
 export class Sandbox {
   id: string;
   info: SandboxInfo | null;

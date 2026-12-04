@@ -18,4 +18,5 @@ export { InMemoryS3Client, S3VirtualFs } from "./storage/s3-vfs.js";
 export { AgentRuntime } from "./agent/runtime.js";
 export { createSandboxServer } from "./server/http.js";
 export { renderPlaygroundHtml } from "./server/playground.js";
+export { createRemoteManagerAdapter, MCP_TOOLS, McpServer } from "./mcp/server.js";
 export { Sandbox } from "./sdk/client.js";

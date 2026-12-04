@@ -17,6 +17,10 @@
     "./server": {
       "types": "./types/index.d.ts",
       "import": "./src/server/http.js"
+    },
+    "./mcp": {
+      "types": "./types/index.d.ts",
+      "import": "./src/mcp/server.js"
     }
   },
   "bin": {

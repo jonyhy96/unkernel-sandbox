@@ -2,11 +2,13 @@
 import {
   AgentRuntime,
   createBackend,
+  createRemoteManagerAdapter,
   createSandboxServer,
   CredentialVault,
   detectJspiSupport,
   EgressBroker,
   LlmProxy,
+  McpServer,
   MountGuard,
   Sandbox,
   SandboxManager,
@@ -48,6 +50,10 @@ Usage:
     --s3-fuse-dir <path>                     Host S3 FUSE CSI base directory for MountGuard
     --api-key <token>                        Optional Bearer token (env: SANDBOX_API_KEY)
     --prewarm <N>                            Pre-warm N alpine instances into WarmPool
+  usbx mcp [options]                         Start MCP Server over stdio (JSON-RPC 2.0)
+    --url <http://...>                       Proxy MCP tools to a remote unkernel-sandbox server
+    --api-key <token>                        Optional Bearer token for --url
+    --backend <auto|unkernel|mock>           Local backend when --url is omitted
   usbx run "<command>" [--image alpine]      Run a one-shot command in an ephemeral sandbox
   usbx ps [--url http://127.0.0.1:8080]      List sandboxes on a running server
   usbx exec <id> "<command>" [--url ...]     Execute a command in an existing sandbox
@@ -133,6 +139,7 @@ async function cmdServe(flags) {
       `[unkernel-sandbox] listening on http://${host}:${port} (backend=${backend.name}, maxSandboxes=${maxSandboxes}, allowlist=${allowlist.join(",") || "deny-all"})`
     );
     console.log(`[unkernel-sandbox] Web Playground: http://${displayHost}:${port}/playground`);
+    console.log(`[unkernel-sandbox] MCP HTTP endpoint: http://${displayHost}:${port}/mcp`);
   });
 
   const shutdown = async () => {
@@ -192,6 +199,33 @@ async function cmdExec(flags, positional) {
   process.exit(res.exitCode);
 }
 
+async function cmdMcp(flags) {
+  const remoteUrl = flags.url || process.env.UNKERNEL_SANDBOX_URL || null;
+  const apiKey = flags["api-key"] || process.env.UNKERNEL_SANDBOX_API_KEY || null;
+
+  let manager;
+  let localManager = null;
+  if (remoteUrl) {
+    manager = createRemoteManagerAdapter({ baseUrl: remoteUrl, apiKey });
+  } else {
+    const backend = await createBackend(flags.backend || process.env.SANDBOX_BACKEND || "auto");
+    localManager = new SandboxManager({ backend });
+    manager = localManager;
+  }
+
+  const mcp = new McpServer({ manager });
+  const rl = mcp.serveStdio(process.stdin, process.stdout);
+
+  const cleanup = async () => {
+    rl.close();
+    if (localManager) await localManager.close();
+    process.exit(0);
+  };
+  process.on("SIGINT", cleanup);
+  process.on("SIGTERM", cleanup);
+  process.stdin.on("end", cleanup);
+}
+
 const { cmd, flags, positional } = parseArgs(process.argv.slice(2));
 switch (cmd) {
   case "doctor":
@@ -199,6 +233,9 @@ switch (cmd) {
     break;
   case "serve":
     await cmdServe(flags);
+    break;
+  case "mcp":
+    await cmdMcp(flags);
     break;
   case "run":
     await cmdRun(flags, positional);

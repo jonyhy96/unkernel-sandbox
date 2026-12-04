@@ -104,7 +104,24 @@ await sandbox.resume();
 await sandbox.kill();
 ```
 
-### 4. One-Shot CLI
+### 4. MCP Server (Claude Code / Cursor / Codex / K8s Agents)
+
+Connect any MCP-compatible AI Agent directly to `unkernel-sandbox` over **stdio** or **HTTP (`POST /mcp`)**:
+
+```json
+{
+  "mcpServers": {
+    "unkernel-sandbox": {
+      "command": "node",
+      "args": ["/path/to/unkernel-sandbox/bin/unkernel-sandbox.js", "mcp", "--backend", "unkernel"]
+    }
+  }
+}
+```
+
+Or proxy stdio MCP to a remote Kubernetes cluster service (`--url http://unkernel-sandbox.default.svc`), or point HTTP MCP clients straight to `POST http://<host>:8080/mcp`.
+
+### 5. One-Shot CLI
 
 ```bash
 node ./bin/unkernel-sandbox.js run "uname -a"
@@ -118,6 +135,7 @@ node ./bin/unkernel-sandbox.js ps --url http://127.0.0.1:8080
 | Endpoint | Method | Description |
 | :--- | :--- | :--- |
 | `/` or `/playground` | `GET` | Interactive Web Playground UI (sandbox lifecycle, terminal, files, SSE Agent & SSRF tester) |
+| `/mcp` | `POST` | Standard MCP (Model Context Protocol) JSON-RPC 2.0 endpoint (9 sandbox tools) |
 | `/healthz` | `GET` | Health probe & active backend info |
 | `/v1/stats` | `GET` | Active sandboxes, warm pool hits/misses, snapshot count, mesh peers |
 | `/v1/mesh` | `GET` | Active `SandboxMesh` virtual peers & connection ACL audit log |
@@ -138,7 +156,7 @@ node ./bin/unkernel-sandbox.js ps --url http://127.0.0.1:8080
 
 ## Kubernetes Deployment & Custom Images
 
-- **Kubernetes**: Ready-to-apply non-root, `readOnlyRootFilesystem`, `drop: [ALL]` manifests in [`deploy/k8s/deployment.yaml`](deploy/k8s/deployment.yaml) and [`deploy/k8s/service.yaml`](deploy/k8s/service.yaml) — no `/dev/kvm` required, with optional gVisor (`runtimeClassName: gvisor`) and S3 FUSE CSI PVC wiring.
+- **Kubernetes**: Ready-to-apply non-root, `readOnlyRootFilesystem`, `drop: [ALL]` manifests in [`deploy/k8s/deployment.yaml`](deploy/k8s/deployment.yaml) and [`deploy/k8s/service.yaml`](deploy/k8s/service.yaml) — no `/dev/kvm` required, with optional gVisor (`runtimeClassName: gvisor`) and S3 FUSE CSI PVC wiring. See [`docs/kubernetes.md`](docs/kubernetes.md) for Sidecar, Service, and StatefulSet multi-replica topologies.
 - **Custom Base Images**: Convert any `linux/arm64` Dockerfile into an `.erofs` / `.ext4` rootfs image with [`scripts/build-rootfs.sh`](scripts/build-rootfs.sh). See [`docs/custom-images.md`](docs/custom-images.md).
 
 ---
