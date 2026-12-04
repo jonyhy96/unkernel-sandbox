@@ -30,6 +30,7 @@ export class SandboxManager {
     this.defaultMemoryMiB = options.defaultMemoryMiB ?? 128;
     this.defaultCpus = options.defaultCpus ?? 1;
     this.mountGuard = options.mountGuard || null;
+    this.defaultMounts = options.defaultMounts || null;
     this.egressBroker = options.egressBroker || null;
     this.llmProxy = options.llmProxy || null;
 
@@ -71,7 +72,7 @@ export class SandboxManager {
     const ttlMs = spec.ttlMs ?? this.defaultTtlMs;
 
     // Resolve and isolate 9p mounts (host S3 FUSE CSI or virtual S3 VFS)
-    const resolvedMounts = {};
+    const resolvedMounts = this.defaultMounts ? { ...this.defaultMounts } : {};
     if (spec.mounts) {
       for (const [guestPath, mountSpec] of Object.entries(spec.mounts)) {
         if (typeof mountSpec === "string" && this.mountGuard) {
@@ -102,6 +103,7 @@ export class SandboxManager {
       mounts: resolvedMounts,
       restore: restoreSnapshot,
     });
+    vm.id = id;
 
     const now = Date.now();
     const record = {
@@ -175,29 +177,30 @@ export class SandboxManager {
     const rec = this._require(sandboxId, ["running"]);
     rec.lastActiveAt = Date.now();
     return rec._vm.exec(command, opts.args || [], {
-      cwd: opts.cwd || "/workspace",
-      env: opts.env,
-      input: opts.input,
+      ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      ...(opts.user !== undefined ? { user: opts.user } : {}),
+      ...(opts.env ? { env: opts.env } : {}),
+      ...(opts.input !== undefined ? { input: opts.input } : {}),
       timeoutMs: opts.timeoutMs ?? 30_000,
     });
   }
 
-  async writeFile(sandboxId, filePath, content) {
+  async writeFile(sandboxId, filePath, content, opts = {}) {
     const rec = this._require(sandboxId, ["running"]);
     rec.lastActiveAt = Date.now();
-    return rec._vm.writeFile(filePath, content);
+    return rec._vm.writeFile(filePath, content, opts);
   }
 
-  async readFile(sandboxId, filePath) {
+  async readFile(sandboxId, filePath, opts = {}) {
     const rec = this._require(sandboxId, ["running"]);
     rec.lastActiveAt = Date.now();
-    return rec._vm.readFile(filePath);
+    return rec._vm.readFile(filePath, opts);
   }
 
-  async listFiles(sandboxId, dirPath = "/workspace") {
+  async listFiles(sandboxId, dirPath = ".", opts = {}) {
     const rec = this._require(sandboxId, ["running"]);
     rec.lastActiveAt = Date.now();
-    return rec._vm.listFiles(dirPath);
+    return rec._vm.listFiles(dirPath, opts);
   }
 
   /**

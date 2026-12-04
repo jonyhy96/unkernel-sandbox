@@ -12,6 +12,7 @@ export interface CustomDistroSpec {
 export interface ExecOptions {
   args?: string[];
   cwd?: string;
+  user?: string | number;
   env?: Record<string, string>;
   input?: string;
   timeoutMs?: number;

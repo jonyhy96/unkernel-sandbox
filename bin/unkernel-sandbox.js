@@ -115,6 +115,18 @@ async function cmdServe(flags) {
   const agentRuntime = new AgentRuntime({ manager, llmProxy, egressBroker });
   const server = createSandboxServer({ manager, agentRuntime, egressBroker, apiKey });
 
+  server.on("error", async (err) => {
+    if (err.code === "EADDRINUSE") {
+      console.error(
+        `[unkernel-sandbox] Port ${port} is already in use on ${host}. Retry with: PORT=${port + 1} npm start (or --port ${port + 1})`
+      );
+    } else {
+      console.error(`[unkernel-sandbox] Server failed to start: ${err.message}`);
+    }
+    await manager.close();
+    process.exit(1);
+  });
+
   server.listen(port, host, () => {
     const displayHost = host === "0.0.0.0" ? "127.0.0.1" : host;
     console.log(

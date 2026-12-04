@@ -49,6 +49,10 @@ describe("Server & SDK: OpenSandbox-compatible HTTP + SSE integration", () => {
       const playgroundHtml = await playgroundRes.text();
       assert.match(playgroundHtml, /unkernel-sandbox — Web Playground/);
       assert.match(playgroundHtml, /Egress &amp; SSRF Policy Tester/);
+      // Ensure inline <script> has valid JavaScript syntax (catches escaping regressions)
+      const scriptMatch = playgroundHtml.match(/<script>([\s\S]*?)<\/script>/);
+      assert.ok(scriptMatch, "Expected inline <script> block in Playground HTML");
+      assert.doesNotThrow(() => new Function(scriptMatch[1]));
 
       // Create via Client SDK
       const sbx = await Sandbox.create({
@@ -62,7 +66,7 @@ describe("Server & SDK: OpenSandbox-compatible HTTP + SSE integration", () => {
       await sbx.files.write("/workspace/app.txt", "hello world");
       assert.equal(await sbx.files.read("/workspace/app.txt"), "hello world");
       const entries = await sbx.files.list("/workspace");
-      assert.equal(entries[0].name, "app.txt");
+      assert.ok(entries.some((e) => e.name === "app.txt"));
 
       const cmd = await sbx.commands.run("cat /workspace/app.txt");
       assert.equal(cmd.stdout, "hello world");

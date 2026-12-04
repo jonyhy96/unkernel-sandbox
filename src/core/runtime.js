@@ -45,25 +45,19 @@ export function detectJspiSupport() {
 
 /**
  * Normalize a POSIX path inside the guest sandbox.
+ * Only resolves relative paths against `cwd` when `cwd` is explicitly provided;
+ * otherwise keeps relative paths relative to the guest image's native working directory.
  * @param {string} targetPath
  * @param {string} [cwd]
  */
-export function normalizeGuestPath(targetPath, cwd = "/workspace") {
+export function normalizeGuestPath(targetPath, cwd = undefined) {
   if (!targetPath || typeof targetPath !== "string") {
     throw new PolicyDeniedError("File path must be a non-empty string");
   }
-  const resolved = targetPath.startsWith("/")
-    ? path.posix.normalize(targetPath)
-    : path.posix.normalize(path.posix.join(cwd, targetPath));
-  return resolved;
-}
-
-/**
- * Quote a POSIX shell argument safely.
- * @param {string} value
- */
-function shellQuote(value) {
-  return `'${String(value).replace(/'/g, "'\\''")}'`;
+  if (targetPath.startsWith("/")) {
+    return path.posix.normalize(targetPath);
+  }
+  return cwd ? path.posix.normalize(path.posix.join(cwd, targetPath)) : path.posix.normalize(targetPath);
 }
 
 /**
@@ -149,6 +143,30 @@ export class UnkernelBackend {
     return fetched;
   }
 
+  async _resolveMounts(mod, mountsConfig) {
+    if (!mountsConfig || Object.keys(mountsConfig).length === 0) {
+      return undefined;
+    }
+    const resolved = {};
+    for (const [guestPath, spec] of Object.entries(mountsConfig)) {
+      if (!spec) continue;
+      if (spec.hostPath && typeof mod.nodeFs === "function") {
+        resolved[guestPath] = {
+          fs: mod.nodeFs(spec.hostPath),
+          readOnly: Boolean(spec.readOnly),
+        };
+      } else if (spec.memoryFiles && typeof mod.MemoryFs === "function") {
+        resolved[guestPath] = {
+          fs: new mod.MemoryFs(spec.memoryFiles),
+          readOnly: Boolean(spec.readOnly),
+        };
+      } else {
+        resolved[guestPath] = spec;
+      }
+    }
+    return Object.keys(resolved).length > 0 ? resolved : undefined;
+  }
+
   /**
    * Spawn a real unkernel Wasm Linux VM instance.
    * @param {object} config
@@ -160,36 +178,23 @@ export class UnkernelBackend {
     const cpus = config.cpus ?? this.defaultCpus;
     const startedAt = Date.now();
 
+    const distro = await this._resolveDistro(mod, distroSpec);
+    const mounts = await this._resolveMounts(mod, config.mounts);
+
     const createOpts = {
       memoryMiB,
       cpus,
+      ...(distro ? { distro } : {}),
+      ...(mounts ? { mounts } : {}),
+      ...(config.network ? { network: config.network } : {}),
     };
 
     if (config.restore) {
-      createOpts.restore = config.restore;
-    } else {
-      const distro = await this._resolveDistro(mod, distroSpec);
-      if (distro) createOpts.distro = distro;
-    }
-
-    if (config.mounts && Object.keys(config.mounts).length > 0) {
-      createOpts.mounts = config.mounts;
-    }
-    if (config.network) {
-      createOpts.network = config.network;
+      createOpts.restore = config.restore.payload ?? config.restore;
     }
 
     const vm = await mod.createKernel(createOpts);
     const bootTimeMs = Date.now() - startedAt;
-
-    // Ensure /workspace exists on fresh boot
-    if (!config.restore && typeof vm.exec === "function") {
-      try {
-        await withTimeout(vm.exec("mkdir", ["-p", "/workspace"]), 10_000, "mkdir /workspace");
-      } catch {
-        // Non-fatal on minimal base shells
-      }
-    }
 
     return new UnkernelVMHandle({
       id: config.id || randomUUID(),
@@ -216,55 +221,67 @@ class UnkernelVMHandle {
 
   async exec(command, args = [], opts = {}) {
     const timeoutMs = opts.timeoutMs ?? 30_000;
-    const cwd = opts.cwd || "/workspace";
-    const envPrefix = opts.env
-      ? Object.entries(opts.env)
-          .map(([k, v]) => `${k}=${shellQuote(v)}`)
-          .join(" ") + " "
-      : "";
-
-    const cmdLine =
-      args && args.length > 0
-        ? [command, ...args].map(shellQuote).join(" ")
-        : command;
-
-    const fullScript = `cd ${shellQuote(cwd)} && ${envPrefix}${cmdLine}`;
     const started = Date.now();
 
-    const res = await withTimeout(
-      this._vm.exec("sh", ["-c", fullScript], {
-        ...(opts.input !== undefined ? { input: opts.input } : {}),
-      }),
-      timeoutMs,
-      command
-    );
+    const controller = new AbortController();
+    let timer;
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => controller.abort(), timeoutMs);
+      if (typeof timer.unref === "function") timer.unref();
+    }
 
-    return {
-      stdout: typeof res.stdout === "string" ? res.stdout : Buffer.from(res.stdout || "").toString("utf8"),
-      stderr: typeof res.stderr === "string" ? res.stderr : Buffer.from(res.stderr || "").toString("utf8"),
-      exitCode: res.exitCode ?? res.code ?? 0,
-      durationMs: Date.now() - started,
+    const execOpts = {
+      ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      ...(opts.user !== undefined ? { user: opts.user } : {}),
+      ...(opts.env ? { env: opts.env } : {}),
+      ...(opts.input !== undefined ? { input: opts.input } : {}),
+      signal: controller.signal,
     };
+
+    try {
+      const res =
+        args && args.length > 0
+          ? await this._vm.exec(command, args, execOpts)
+          : await this._vm.exec("sh", ["-c", command], execOpts);
+      return {
+        stdout: typeof res.stdout === "string" ? res.stdout : Buffer.from(res.stdout || "").toString("utf8"),
+        stderr: typeof res.stderr === "string" ? res.stderr : Buffer.from(res.stderr || "").toString("utf8"),
+        exitCode: res.exitCode ?? 0,
+        durationMs: Date.now() - started,
+      };
+    } catch (err) {
+      if (controller.signal.aborted) {
+        throw new ExecutionTimeoutError(timeoutMs, command);
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
-  async writeFile(filePath, content) {
-    const target = normalizeGuestPath(filePath);
-    const parent = path.posix.dirname(target);
+  async writeFile(filePath, content, opts = {}) {
+    const target = normalizeGuestPath(filePath, opts.cwd);
     const b64 = Buffer.isBuffer(content)
       ? content.toString("base64")
       : Buffer.from(String(content), "utf8").toString("base64");
 
-    const script = `mkdir -p ${shellQuote(parent)} && base64 -d > ${shellQuote(target)}`;
-    const res = await this._vm.exec("sh", ["-c", script], { input: b64 });
+    const res = await this._vm.exec("sh", ["-c", 'base64 -d > "$1"', "--", target], {
+      input: b64,
+      ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      ...(opts.user !== undefined ? { user: opts.user } : {}),
+    });
     if ((res.exitCode ?? 0) !== 0) {
       throw new Error(`Failed to write file '${target}': ${res.stderr || res.stdout}`);
     }
     return { path: target, bytes: Buffer.byteLength(content) };
   }
 
-  async readFile(filePath) {
-    const target = normalizeGuestPath(filePath);
-    const res = await this._vm.exec("sh", ["-c", `base64 ${shellQuote(target)}`]);
+  async readFile(filePath, opts = {}) {
+    const target = normalizeGuestPath(filePath, opts.cwd);
+    const res = await this._vm.exec("base64", [target], {
+      ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      ...(opts.user !== undefined ? { user: opts.user } : {}),
+    });
     if ((res.exitCode ?? 0) !== 0) {
       throw new Error(`Failed to read file '${target}': ${res.stderr || "Not found"}`);
     }
@@ -272,12 +289,15 @@ class UnkernelVMHandle {
     return Buffer.from(raw, "base64").toString("utf8");
   }
 
-  async listFiles(dirPath = "/workspace") {
-    const target = normalizeGuestPath(dirPath);
-    const res = await this._vm.exec("sh", [
-      "-c",
-      `ls -1ap ${shellQuote(target)} 2>/dev/null || true`,
-    ]);
+  async listFiles(dirPath = ".", opts = {}) {
+    const target = normalizeGuestPath(dirPath || ".", opts.cwd);
+    const res = await this._vm.exec("ls", ["-1ap", target], {
+      ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      ...(opts.user !== undefined ? { user: opts.user } : {}),
+    });
+    if ((res.exitCode ?? 0) !== 0) {
+      throw new Error(`Failed to list directory '${target}': ${res.stderr || "Not found"}`);
+    }
     const lines = String(res.stdout || "")
       .split("\n")
       .map((s) => s.trim())
@@ -287,7 +307,7 @@ class UnkernelVMHandle {
       const name = isDir ? entry.slice(0, -1) : entry;
       return {
         name,
-        path: path.posix.join(target, name),
+        path: target === "." ? name : path.posix.join(target, name),
         type: isDir ? "directory" : "file",
       };
     });
@@ -305,14 +325,15 @@ class UnkernelVMHandle {
     if (typeof this._vm.snapshot !== "function") {
       throw new BackendUnavailableError("Installed unkernel instance does not support vm.snapshot()");
     }
-    const data = await this._vm.snapshot();
+    const data = await this._vm.snapshot({ stop: true });
+    this.closed = true;
     return {
       format: "unkernel-snapshot-v1",
       distro: this.distro,
       cpus: this.cpus,
       memoryMiB: this.memoryMiB,
       payload: data,
-      sizeBytes: data?.byteLength ?? data?.length ?? 0,
+      sizeBytes: data?.memory?.byteLength ?? data?.byteLength ?? 0,
     };
   }
 
@@ -320,7 +341,9 @@ class UnkernelVMHandle {
     if (this.closed) return;
     this.closed = true;
     try {
-      if (typeof this._vm.destroy === "function") {
+      if (typeof this._vm.stop === "function") {
+        await this._vm.stop({ code: 0, reason: "sandbox destroyed" });
+      } else if (typeof this._vm.destroy === "function") {
         await this._vm.destroy();
       } else if (typeof this._vm.close === "function") {
         await this._vm.close();
@@ -352,10 +375,22 @@ export class MockBackend {
     const memoryMiB = config.memoryMiB ?? this.defaultMemoryMiB;
     const cpus = config.cpus ?? this.defaultCpus;
 
-    let initialFiles = new Map();
+    const defaultHome = distro === "base" ? "/root" : "/home/user";
+    let initialFiles = new Map([
+      [
+        "/etc/os-release",
+        distro === "debian"
+          ? 'PRETTY_NAME="Debian GNU/Linux 12 (bookworm) [mock]"\nID=debian\n'
+          : 'NAME="Alpine Linux"\nPRETTY_NAME="Alpine Linux [mock]"\nID=alpine\n',
+      ],
+      ["/etc/hostname", "unkernel\n"],
+      ["/etc/hosts", "127.0.0.1 localhost unkernel\n"],
+      ["/proc/version", "Linux version 7.0.0-wasm (unkernel@wasm) #1 SMP aarch64\n"],
+    ]);
     let initialEnv = {
       PATH: "/usr/local/bin:/usr/bin:/bin",
-      HOME: "/root",
+      HOME: defaultHome,
+      USER: distro === "base" ? "root" : "user",
       SANDBOX_DISTRO: distro,
       SANDBOX_ARCH: "aarch64",
     };
@@ -394,11 +429,15 @@ class MockVMHandle {
     this.closed = false;
   }
 
+  _defaultCwd() {
+    return this._env.HOME || "/home/user";
+  }
+
   _findMount(guestPath) {
-    const normalized = normalizeGuestPath(guestPath);
+    const normalized = normalizeGuestPath(guestPath, this._defaultCwd());
     const entries = Object.entries(this._mounts).sort((a, b) => b[0].length - a[0].length);
     for (const [mountPoint, adapter] of entries) {
-      const normMount = normalizeGuestPath(mountPoint);
+      const normMount = normalizeGuestPath(mountPoint, "/");
       if (normalized === normMount || normalized.startsWith(`${normMount}/`)) {
         const rel = normalized === normMount ? "" : normalized.slice(normMount.length + 1);
         return { mountPoint: normMount, rel, adapter };
@@ -407,8 +446,8 @@ class MockVMHandle {
     return null;
   }
 
-  async writeFile(filePath, content) {
-    const target = normalizeGuestPath(filePath);
+  async writeFile(filePath, content, opts = {}) {
+    const target = normalizeGuestPath(filePath, opts.cwd || this._defaultCwd());
     const text = Buffer.isBuffer(content) ? content.toString("utf8") : String(content);
     const mount = this._findMount(target);
     if (mount && typeof mount.adapter?.writeFile === "function") {
@@ -419,8 +458,8 @@ class MockVMHandle {
     return { path: target, bytes: Buffer.byteLength(text) };
   }
 
-  async readFile(filePath) {
-    const target = normalizeGuestPath(filePath);
+  async readFile(filePath, opts = {}) {
+    const target = normalizeGuestPath(filePath, opts.cwd || this._defaultCwd());
     const mount = this._findMount(target);
     if (mount && typeof mount.adapter?.readFile === "function") {
       return mount.adapter.readFile(mount.rel);
@@ -431,8 +470,9 @@ class MockVMHandle {
     return this._files.get(target);
   }
 
-  async listFiles(dirPath = "/workspace") {
-    const target = normalizeGuestPath(dirPath);
+  async listFiles(dirPath = ".", opts = {}) {
+    const baseCwd = opts.cwd || this._defaultCwd();
+    const target = normalizeGuestPath(dirPath || ".", baseCwd);
     const mount = this._findMount(target);
     if (mount && typeof mount.adapter?.listDir === "function") {
       const items = await mount.adapter.listDir(mount.rel);
@@ -445,12 +485,19 @@ class MockVMHandle {
 
     const prefix = target === "/" ? "/" : `${target}/`;
     const seen = new Map();
-    for (const filePath of this._files.keys()) {
+    const allPaths = [
+      ...this._files.keys(),
+      ...Object.keys(this._mounts).map((m) => normalizeGuestPath(m, "/")),
+    ];
+    for (const filePath of allPaths) {
       if (filePath.startsWith(prefix)) {
         const rest = filePath.slice(prefix.length);
         const [first, ...others] = rest.split("/");
         if (!first) continue;
-        const type = others.length > 0 ? "directory" : "file";
+        const isMountDir = Object.keys(this._mounts)
+          .map((m) => normalizeGuestPath(m, "/"))
+          .some((m) => m === path.posix.join(target, first));
+        const type = others.length > 0 || isMountDir ? "directory" : "file";
         if (!seen.has(first) || type === "directory") {
           seen.set(first, {
             name: first,
@@ -465,7 +512,7 @@ class MockVMHandle {
 
   async exec(command, args = [], opts = {}) {
     const timeoutMs = opts.timeoutMs ?? 30_000;
-    const cwd = opts.cwd || "/workspace";
+    const cwd = opts.cwd || this._defaultCwd();
     const env = { ...this._env, ...(opts.env || {}) };
     const started = Date.now();
 
@@ -569,6 +616,31 @@ class MockVMHandle {
       }
       case "mkdir":
         return { stdout: "", stderr: "", exitCode: 0 };
+      case "touch": {
+        for (const p of rest.filter((t) => !t.startsWith("-"))) {
+          const target = normalizeGuestPath(p, ctx.cwd);
+          if (!this._files.has(target)) {
+            await this.writeFile(target, "");
+          }
+        }
+        return { stdout: "", stderr: "", exitCode: 0 };
+      }
+      case "whoami":
+        return { stdout: "root\n", stderr: "", exitCode: 0 };
+      case "hostname":
+        return { stdout: "unkernel\n", stderr: "", exitCode: 0 };
+      case "date":
+        return { stdout: `${new Date().toUTCString()}\n`, stderr: "", exitCode: 0 };
+      case "id":
+        return { stdout: "uid=0(root) gid=0(root) groups=0(root)\n", stderr: "", exitCode: 0 };
+      case "help":
+        return {
+          stdout:
+            "Mock shell built-ins: uname, pwd, ls, cat, echo, env, mkdir, touch, rm, whoami, id, hostname, date, sleep, exit\n" +
+            "(Switch to --backend unkernel on Node 24+ for a full Alpine/Debian Linux shell.)\n",
+          stderr: "",
+          exitCode: 0,
+        };
       case "rm": {
         for (const p of rest.filter((t) => !t.startsWith("-"))) {
           this._files.delete(normalizeGuestPath(p, ctx.cwd));

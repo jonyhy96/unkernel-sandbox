@@ -38,7 +38,7 @@ export class Sandbox {
         );
         return res.content;
       },
-      list: async (dirPath = "/workspace") => {
+      list: async (dirPath = ".") => {
         const res = await this._request(
           "GET",
           `/v1/sandboxes/${encodeURIComponent(this.id)}/files/list?path=${encodeURIComponent(dirPath)}`

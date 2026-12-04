@@ -90,7 +90,16 @@ export function createSandboxServer({
       }
 
       if (pathname === "/v1/stats" && method === "GET") {
-        return sendJson(res, 200, manager.stats());
+        return sendJson(res, 200, {
+          ...manager.stats(),
+          egressAllowlist: egressBroker ? egressBroker.allowlist : [],
+          llmMode: agentRuntime?.llmProxy?.apiKey
+            ? "upstream"
+            : agentRuntime?.llmProxy?._handler
+              ? "custom"
+              : "unconfigured",
+          authRequired: Boolean(apiKey),
+        });
       }
 
       if (pathname === "/v1/sandboxes" && method === "POST") {
@@ -145,6 +154,7 @@ export function createSandboxServer({
           const result = await manager.exec(id, body.command, {
             args: body.args,
             cwd: body.cwd,
+            user: body.user,
             env: body.env,
             input: body.input,
             timeoutMs: body.timeoutMs,
@@ -168,7 +178,7 @@ export function createSandboxServer({
           return sendJson(res, 200, { path: targetPath, content });
         }
         if (rest === "files/list" && method === "GET") {
-          const dirPath = parsedUrl.searchParams.get("path") || "/workspace";
+          const dirPath = parsedUrl.searchParams.get("path") || ".";
           const entries = await manager.listFiles(id, dirPath);
           return sendJson(res, 200, { path: dirPath, entries });
         }
@@ -198,20 +208,41 @@ export function createSandboxServer({
 
           const wantsSse = (req.headers.accept || "").includes("text/event-stream");
           if (wantsSse) {
+            // Validate sandbox state before opening SSE stream so 404/409 return proper HTTP status
+            const sbxInfo = manager.get(id);
+            if (sbxInfo.status !== "running") {
+              throw new SandboxError(
+                `Sandbox '${id}' is '${sbxInfo.status}'; resume it before running an agent turn`,
+                "INVALID_SANDBOX_STATE",
+                409
+              );
+            }
             res.writeHead(200, {
               "content-type": "text/event-stream; charset=utf-8",
               "cache-control": "no-cache",
               connection: "keep-alive",
             });
-            const turn = await agentRuntime.runTurn(id, body.prompt, {
-              model: body.model,
-              maxSteps: body.maxSteps,
-              onEvent: (ev) => {
-                res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
-              },
-            });
-            res.write(`event: result\ndata: ${JSON.stringify({ answer: turn.answer, steps: turn.steps, usage: turn.usage })}\n\n`);
-            res.end();
+            try {
+              const turn = await agentRuntime.runTurn(id, body.prompt, {
+                model: body.model,
+                maxSteps: body.maxSteps,
+                onEvent: (ev) => {
+                  res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
+                },
+              });
+              res.write(
+                `event: result\ndata: ${JSON.stringify({ answer: turn.answer, steps: turn.steps, usage: turn.usage })}\n\n`
+              );
+            } catch (err) {
+              res.write(
+                `event: error\ndata: ${JSON.stringify({
+                  code: err?.code || "AGENT_ERROR",
+                  message: err?.message || String(err),
+                })}\n\n`
+              );
+            } finally {
+              res.end();
+            }
             return;
           }
 
@@ -227,6 +258,10 @@ export function createSandboxServer({
         error: { code: "NOT_FOUND", message: `Route ${method} ${pathname} not found` },
       });
     } catch (err) {
+      if (res.headersSent) {
+        res.end();
+        return;
+      }
       if (err instanceof SandboxError) {
         return sendJson(res, err.statusCode, err.toJSON());
       }

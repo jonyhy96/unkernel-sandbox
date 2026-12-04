@@ -140,7 +140,7 @@ export class AgentRuntime {
           data = await this.manager.writeFile(sandboxId, args.path, args.content);
           break;
         case "list_files":
-          data = { entries: await this.manager.listFiles(sandboxId, args.path || "/workspace") };
+          data = { entries: await this.manager.listFiles(sandboxId, args.path || ".") };
           break;
         case "http_fetch":
           if (!this.egressBroker) {
