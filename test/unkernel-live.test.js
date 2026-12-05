@@ -138,15 +138,14 @@ describe("Live: Real pithings/unkernel Linux 7.x Wasm VM", { skip: !liveEnabled 
       const serverExec = manager.exec(
         serverSbx.id,
         'nc -l -p 9000 -e sh -c \'read line; printf "PONG:%s\\n" "$line"; printf "%s\\n" "$line" >&2\'',
-        { timeoutMs: 10_000 }
+        { timeoutMs: 15_000 }
       );
-      await new Promise((r) => setTimeout(r, 300));
 
-      // Client connects over real Linux DNS + TCP to server.mesh:9000
+      // Client retries briefly until serverSbx's nc listener binds :9000 (avoids CI CPU race)
       const clientRes = await manager.exec(
         clientSbx.id,
-        'printf "PING from client\\n" | nc -w 3 server.mesh 9000',
-        { timeoutMs: 10_000 }
+        'for i in 1 2 3 4 5 6 7 8 9 10; do out=$(printf "PING from client\\n" | nc -w 3 server.mesh 9000 2>/dev/null); if [ -n "$out" ]; then printf "%s\\n" "$out"; exit 0; fi; sleep 0.25; done; exit 1',
+        { timeoutMs: 15_000 }
       );
       const serverRes = await serverExec;
 
