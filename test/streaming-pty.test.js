@@ -62,7 +62,10 @@ describe("Streaming Commands (SSE) & Interactive PTY (WebSocket)", () => {
     }
   });
 
-  it("opens full-duplex WebSocket PTY, enforces auth, echoes input, resizes, and exits cleanly", async () => {
+  it(
+    "opens full-duplex WebSocket PTY, enforces auth, echoes input, resizes, and exits cleanly",
+    { skip: typeof globalThis.WebSocket !== "function" },
+    async () => {
     const env = await startServer("pty-secret");
     try {
       const sbx = await Sandbox.create({ baseUrl: env.baseUrl, apiKey: "pty-secret", image: "alpine" });
@@ -117,7 +120,10 @@ describe("Streaming Commands (SSE) & Interactive PTY (WebSocket)", () => {
     }
   });
 
-  it("handles large binary/text frames (>126 bytes) over RFC 6455 WebSocket", async () => {
+  it(
+    "handles large binary/text frames (>126 bytes) over RFC 6455 WebSocket",
+    { skip: typeof globalThis.WebSocket !== "function" },
+    async () => {
     const env = await startServer();
     try {
       const sbx = await Sandbox.create({ baseUrl: env.baseUrl, image: "alpine" });

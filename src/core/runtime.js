@@ -78,7 +78,6 @@ async function withTimeout(promise, timeoutMs, label) {
     timer = setTimeout(() => {
       reject(new ExecutionTimeoutError(timeoutMs, label));
     }, timeoutMs);
-    if (typeof timer.unref === "function") timer.unref();
   });
 
   try {
