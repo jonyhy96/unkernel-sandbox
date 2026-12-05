@@ -1,5 +1,9 @@
 # unkernel-sandbox
 
+[![CI](https://github.com/jonyhy96/unkernel-sandbox/actions/workflows/ci.yml/badge.svg)](https://github.com/jonyhy96/unkernel-sandbox/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/jonyhy96/unkernel-sandbox)](https://github.com/jonyhy96/unkernel-sandbox/releases)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+
 **Zero-KVM WebAssembly Linux Sandbox for AI Agents** — powered by [`pithings/unkernel`](https://github.com/pithings/unkernel) (a real Linux 7.x kernel compiled to WebAssembly + `kwemu`), featuring an **OpenSandbox-aligned REST API & JS/TS SDK**, **real-time SSE command streaming & full-duplex WebSocket PTY (`xterm.js` + `usbx shell`)**, **SSRF-guarded guest internet + zero-trust `SandboxMesh`**, **S3 FUSE / CSI `9p` mounts (`MountGuard` RO/RW)**, **Warm Pool + disk-backed Pause/Resume snapshots**, **built-in MCP Server (stdio & HTTP)**, and **non-privileged Kubernetes deployment**.
 
 ---

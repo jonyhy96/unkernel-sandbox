@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-tests:
+    name: Unit Tests (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [20, 22]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm test
+
+  live-unkernel-tests:
+    name: Full & Live Unkernel Linux 7.x Tests (Node 26)
+    runs-on: ubuntu-latest
+    container:
+      image: node:26-slim
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm ci
+      - run: node ./bin/unkernel-sandbox.js doctor
+      - run: npm test
+
+  docker-build:
+    name: Docker Image Build Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: unkernel-sandbox:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
