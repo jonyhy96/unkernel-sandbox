@@ -712,7 +712,7 @@ export function renderPlaygroundHtml() {
           <button class="sm" id="presetPromptBtn" style="margin-left: auto">Fill Sample Prompt</button>
         </div>
         <form id="agentForm" class="row">
-          <input id="promptInput" class="grow" type="text" placeholder="Ask the agent to inspect /workspace or run commands inside the sandbox..." />
+          <input id="promptInput" class="grow" type="text" placeholder="Ask the agent to inspect files or run commands inside the sandbox..." />
           <button id="runAgentBtn" type="submit" class="primary">Run Turn (SSE)</button>
         </form>
         <div id="agentFeed" class="sse-feed">
@@ -1685,7 +1685,7 @@ export function renderPlaygroundHtml() {
     }
 
     $("presetPromptBtn").addEventListener("click", () => {
-      $("promptInput").value = "Inspect /workspace and check the Linux kernel version.";
+      $("promptInput").value = "Inspect the home directory and check the Linux kernel version.";
       $("promptInput").focus();
     });
 

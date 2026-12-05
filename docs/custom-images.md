@@ -43,8 +43,8 @@ Never install S3 FUSE or put S3 credentials inside the guest VM. Instead, keep c
 
 ### Mode A: Kubernetes S3 FUSE CSI + `MountGuard` (Host Directory → `9p`)
 1. Mount your S3 bucket onto the worker Pod via AWS Mountpoint for S3 CSI or JuiceFS CSI (e.g. `/mnt/s3-csi`).
-2. Start `unkernel-sandbox` with `--s3-fuse-dir /mnt/s3-csi`.
-3. `MountGuard` validates every requested mount against path traversal (`..`) and symlink escapes (`realpath`), confining each tenant strictly to `/mnt/s3-csi/<tenantId>/...`.
+2. Start `unkernel-sandbox` with `--s3-fuse-dir /mnt/s3-csi` (read-only by default; add `--s3-fuse-rw` or `S3_FUSE_RW=true` to allow writable mounts and safe automatic tenant subdirectory creation).
+3. `MountGuard` validates every requested mount against path traversal (`..`) and symlink escapes (`realpath`), confining each tenant strictly to `/mnt/s3-csi/<tenantId>/...`. Per-mount `{ subpath, readOnly: true }` overrides are supported on writable servers; requesting `readOnly: false` on a read-only server fails fast with HTTP `403`.
 
 ### Mode B: Pure-Userspace `S3VirtualFs` (No CSI / No Privileged Daemon)
 Use `S3VirtualFs` directly in Node.js with an S3 client, tenant prefix, read-only enforcement, and an LRU cache—zero FUSE plugins required on Kubernetes nodes.

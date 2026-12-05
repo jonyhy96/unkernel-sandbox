@@ -163,7 +163,7 @@ sequenceDiagram
 
 ### 6.1 节点与 Pod 密度规划
 
-- **普通 Pod 即可运行**：Node.js 22+（启用 WebAssembly JSPI 支持），无需 `/dev/kvm`。
+- **普通 Pod 即可运行**：Node.js 24+（启用 `--experimental-wasm-jspi`）或 Node.js 25/26 LTS（原生支持 `WebAssembly.Suspending`），无需 `/dev/kvm`。
 - **并发模型**：每个 Worker Pod 使用 `worker_threads`（或子进程池）隔离运行 `N` 个 `unkernel` 实例（例如 4C/8G Pod 可承载 ~30–60 个休眠/轻载会话，或 ~8–16 个活跃会话，视 Guest 内存 64–256MB 配置而定）。
 - **单会话资源硬隔离**：
   - 内存：为每个 `unkernel` 实例设定固定 Guest RAM 上限（如 128MB / 256MB）+ Worker 线程 `resourceLimits`。

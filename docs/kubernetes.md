@@ -22,7 +22,7 @@ containers:
       - name: UNKERNEL_SANDBOX_URL
         value: "http://127.0.0.1:8080"
   - name: sandbox-sidecar
-    image: ghcr.io/your-org/unkernel-sandbox:latest
+    image: ghcr.io/jonyhy96/unkernel-sandbox:latest
     args: ["serve", "--port", "8080", "--host", "127.0.0.1", "--backend", "unkernel"]
     securityContext:
       allowPrivilegeEscalation: false
@@ -51,5 +51,5 @@ For hundreds to thousands of concurrent sandboxes:
 1. Deploy `unkernel-sandbox` workers as a **`StatefulSet` + Headless Service** (`worker-0.unkernel-sandbox-headless`, `worker-1...`).
 2. Put a thin stateless **Gateway / Router** in front that stores `sandboxId -> workerPodHost` in Redis (or routes by `sandboxId` prefix / consistent hash).
 3. Persist paused snapshots (`pause()` / `resume()`) to shared **S3 / OSS** so a sandbox paused on `worker-0` can be resumed on any worker Pod.
-4. Mount tenant S3 datasets via an **S3 FUSE CSI Driver** (e.g. AWS Mountpoint for S3 CSI or JuiceFS CSI) at `/mnt/s3-csi` and pass `--s3-fuse-dir /mnt/s3-csi` so `MountGuard` confines each tenant to `/mnt/s3-csi/<tenantId>/`.
+4. Mount tenant S3 datasets via an **S3 FUSE CSI Driver** (e.g. AWS Mountpoint for S3 CSI or JuiceFS CSI) at `/mnt/s3-csi` and pass `--s3-fuse-dir /mnt/s3-csi` (add `--s3-fuse-rw` for writable mounts with safe tenant subdir auto-creation) so `MountGuard` confines each tenant to `/mnt/s3-csi/<tenantId>/`.
 5. For high-sensitivity multi-tenant workloads, set `runtimeClassName: gvisor` on the worker Pod spec for defense-in-depth (**Linux Guest → Wasm/V8 → gVisor**).

@@ -5,7 +5,7 @@
  * ```js
  * const sandbox = await Sandbox.create({ baseUrl: "http://127.0.0.1:8080", image: "alpine" });
  * const res = await sandbox.commands.run("uname -a");
- * await sandbox.files.write("/workspace/hello.txt", "hello");
+ * await sandbox.files.write("hello.txt", "hello");
  * await sandbox.kill();
  * ```
  */

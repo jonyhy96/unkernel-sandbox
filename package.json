@@ -57,6 +57,14 @@
     "security"
   ],
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jonyhy96/unkernel-sandbox.git"
+  },
+  "homepage": "https://github.com/jonyhy96/unkernel-sandbox#readme",
+  "bugs": {
+    "url": "https://github.com/jonyhy96/unkernel-sandbox/issues"
+  },
   "engines": {
     "node": ">=18.19.0"
   },

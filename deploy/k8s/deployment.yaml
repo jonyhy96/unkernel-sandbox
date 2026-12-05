@@ -31,7 +31,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: worker
-          image: ghcr.io/your-org/unkernel-sandbox:latest
+          image: ghcr.io/jonyhy96/unkernel-sandbox:latest
           imagePullPolicy: IfNotPresent
           # No /dev/kvm, no privileged mode, no hostPath required
           args:
