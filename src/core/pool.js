@@ -142,7 +142,8 @@ export class WarmPool {
   }
 
   _key({ distro = "alpine", memoryMiB = 128, cpus = 1, hasNet = false }) {
-    const distroName = typeof distro === "string" ? distro : distro?.name || "custom";
+    const distroName =
+      typeof distro === "string" ? distro : distro?.oci || distro?.name || "custom";
     return `${distroName}:${memoryMiB}:${cpus}:${hasNet ? "net" : "isolated"}`;
   }
 

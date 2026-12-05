@@ -7,6 +7,14 @@ export {
   UnkernelBackend,
 } from "./core/runtime.js";
 export { SnapshotStore, WarmPool } from "./core/pool.js";
+export {
+  isOciImageReference,
+  OciImageResolver,
+  parseOciEnv,
+  parseOciReference,
+  parseWwwAuthenticate,
+  selectArm64Manifest,
+} from "./core/oci.js";
 export { SandboxManager } from "./core/manager.js";
 export { assertSafeUrl, isPrivateOrBlockedIp } from "./security/ssrf.js";
 export { CredentialVault } from "./security/vault.js";

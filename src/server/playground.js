@@ -565,12 +565,17 @@ export function renderPlaygroundHtml() {
         </div>
         <div class="form-grid">
           <label>
-            Base Image
-            <select id="distroSelect">
-              <option value="alpine">alpine</option>
-              <option value="debian">debian</option>
-              <option value="base">base (busybox)</option>
-            </select>
+            Image (Built-in or OCI ARM64)
+            <input id="distroSelect" list="imagePresets" type="text" value="alpine" placeholder="alpine or python:3.12-alpine" />
+            <datalist id="imagePresets">
+              <option value="alpine"></option>
+              <option value="debian"></option>
+              <option value="base"></option>
+              <option value="alpine:3.20"></option>
+              <option value="python:3.12-alpine"></option>
+              <option value="node:22-alpine"></option>
+              <option value="busybox:1.36-musl"></option>
+            </datalist>
           </label>
           <label>
             Memory (MiB)

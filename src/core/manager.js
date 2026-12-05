@@ -214,7 +214,8 @@ export class SandboxManager {
     const record = {
       id,
       tenantId,
-      distro: typeof distro === "string" ? distro : distro?.name || "custom",
+      distro:
+        typeof distro === "string" ? distro : distro?.oci || distro?.name || "custom",
       backend: vm.backend,
       status: "running",
       memoryMiB,

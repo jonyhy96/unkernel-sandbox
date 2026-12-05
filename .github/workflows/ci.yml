@@ -33,6 +33,7 @@ jobs:
       image: node:26-slim
     steps:
       - uses: actions/checkout@v4
+      - run: apt-get update && apt-get install -y --no-install-recommends erofs-utils e2fsprogs ca-certificates
       - run: npm ci
       - run: node ./bin/unkernel-sandbox.js doctor
       - run: npm test

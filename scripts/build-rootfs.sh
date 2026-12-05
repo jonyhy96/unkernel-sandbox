@@ -38,20 +38,33 @@ mkdir -p "$(dirname "$OUTPUT_FILE")" "$WORKDIR/rootfs"
 echo "[1/4] Building linux/arm64 OCI image from $DOCKER_CTX ..."
 docker buildx build --platform=linux/arm64 --load -t "$IMAGE_TAG" "$DOCKER_CTX"
 
-echo "[2/4] Exporting container rootfs ..."
+echo "[2/4] Exporting container rootfs & injecting unkernel kw-init bootstrap ..."
 CID="$(docker create --platform=linux/arm64 "$IMAGE_TAG")"
-docker export "$CID" | tar -x -C "$WORKDIR/rootfs"
+docker export "$CID" | tar -x -C "$WORKDIR/rootfs" --no-same-owner --exclude='./dev/*' --exclude='dev/*'
+mkdir -p "$WORKDIR/rootfs/usr/local/sbin" "$WORKDIR/rootfs/etc" "$WORKDIR/rootfs/dev" "$WORKDIR/rootfs/proc" "$WORKDIR/rootfs/sys" "$WORKDIR/rootfs/run" "$WORKDIR/rootfs/tmp" "$WORKDIR/rootfs/mnt" "$WORKDIR/rootfs/data"
+cat > "$WORKDIR/rootfs/etc/inittab" <<'EOF'
+::sysinit:/usr/lib/kw/rc
+::sysinit:/usr/lib/kw/net
+::respawn:/usr/bin/kwbox tty serve
+::ctrlaltdel:/run/kw-lower/bin/busybox reboot
+::shutdown:/usr/lib/kw/shutdown
+EOF
+cat > "$WORKDIR/rootfs/usr/local/sbin/kw-init" <<'EOF'
+#!/run/kw-lower/bin/busybox sh
+exec /run/kw-lower/bin/busybox init
+EOF
+chmod 0755 "$WORKDIR/rootfs/usr/local/sbin/kw-init"
 
-echo "[3/4] Packing rootfs into $OUTPUT_FILE ..."
+echo "[3/4] Packing rootfs into $OUTPUT_FILE (LABEL=kwroot) ..."
 case "$OUTPUT_FILE" in
   *.erofs)
     command -v mkfs.erofs >/dev/null 2>&1 || { echo "Error: mkfs.erofs not found (install erofs-utils)"; exit 1; }
-    mkfs.erofs -zlz4hc "$OUTPUT_FILE" "$WORKDIR/rootfs"
+    mkfs.erofs -L kwroot -zlz4hc "$OUTPUT_FILE" "$WORKDIR/rootfs"
     ;;
   *.ext4)
     command -v mkfs.ext4 >/dev/null 2>&1 || { echo "Error: mkfs.ext4 not found (install e2fsprogs)"; exit 1; }
     truncate -s "${SIZE_MB}M" "$OUTPUT_FILE"
-    mkfs.ext4 -F -d "$WORKDIR/rootfs" "$OUTPUT_FILE"
+    mkfs.ext4 -L kwroot -F -d "$WORKDIR/rootfs" "$OUTPUT_FILE"
     ;;
   *)
     echo "Error: output file must end with .erofs or .ext4"

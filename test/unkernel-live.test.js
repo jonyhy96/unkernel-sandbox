@@ -331,4 +331,36 @@ describe("Live: Real pithings/unkernel Linux 7.x Wasm VM", { skip: !liveEnabled 
       await fs.rm(csiBase, { recursive: true, force: true });
     }
   });
+
+  it("pulls and boots an OCI linux/arm64 image (alpine:3.20) directly without Docker Daemon and caches it", async () => {
+    const ociCacheDir = await fs.mkdtemp(path.join(os.tmpdir(), "usbx-oci-live-"));
+    const manager = new SandboxManager({
+      backend: new UnkernelBackend({
+        defaultMemoryMiB: 128,
+        oci: { cacheDir: ociCacheDir },
+      }),
+    });
+    try {
+      const sbx = await manager.create({ image: "alpine:3.20", memoryMiB: 128, internet: false });
+      assert.equal(sbx.distro, "alpine:3.20");
+      assert.equal(sbx.status, "running");
+
+      const rel = await manager.exec(sbx.id, "cat /etc/alpine-release && uname -m");
+      assert.equal(rel.exitCode, 0, `stderr=${rel.stderr}`);
+      assert.match(rel.stdout, /^3\.20\./);
+      assert.match(rel.stdout, /aarch64/);
+
+      await manager.kill(sbx.id);
+
+      // Second boot uses the cached kwroot image on disk
+      const sbx2 = await manager.create({ image: "alpine:3.20", memoryMiB: 128, internet: false });
+      const check2 = await manager.exec(sbx2.id, "cat /etc/alpine-release");
+      assert.equal(check2.exitCode, 0);
+      assert.match(check2.stdout, /^3\.20\./);
+      await manager.kill(sbx2.id);
+    } finally {
+      await manager.close();
+      await fs.rm(ociCacheDir, { recursive: true, force: true });
+    }
+  });
 });

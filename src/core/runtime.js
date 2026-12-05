@@ -6,6 +6,7 @@ import {
   ExecutionTimeoutError,
   PolicyDeniedError,
 } from "./errors.js";
+import { isOciImageReference, OciImageResolver } from "./oci.js";
 
 /**
  * Inspect Node.js runtime capabilities required by pithings/unkernel (WebAssembly JSPI).
@@ -98,6 +99,7 @@ export class UnkernelBackend {
     this.defaultMemoryMiB = options.defaultMemoryMiB || 128;
     this.defaultCpus = options.defaultCpus || 1;
     this.distroCache = new Map();
+    this.ociResolver = options.ociResolver || new OciImageResolver(options.oci || {});
     this._modPromise = null;
   }
 
@@ -147,21 +149,25 @@ export class UnkernelBackend {
 
   async _resolveDistro(mod, distroSpec) {
     if (!distroSpec || distroSpec === "base") {
-      return undefined;
+      return { distro: undefined, ociMeta: null };
+    }
+    if (isOciImageReference(distroSpec)) {
+      const ociMeta = await this.ociResolver.resolve(distroSpec);
+      return { distro: ociMeta.diskPath, ociMeta };
     }
     if (typeof distroSpec === "object") {
       // Custom ARM64/RISC-V .erofs / .ext4 rootfs descriptor: { name, url, sha256, size }
-      return distroSpec;
+      return { distro: distroSpec, ociMeta: null };
     }
     if (this.distroCache.has(distroSpec)) {
-      return this.distroCache.get(distroSpec);
+      return { distro: this.distroCache.get(distroSpec), ociMeta: null };
     }
     if (typeof mod.fetchDistro !== "function") {
       throw new BackendUnavailableError("Installed 'unkernel' module does not export fetchDistro()");
     }
     const fetched = await mod.fetchDistro(distroSpec);
     this.distroCache.set(distroSpec, fetched);
-    return fetched;
+    return { distro: fetched, ociMeta: null };
   }
 
   async _resolveMounts(mod, mountsConfig) {
@@ -199,7 +205,7 @@ export class UnkernelBackend {
     const cpus = config.cpus ?? this.defaultCpus;
     const startedAt = Date.now();
 
-    const distro = await this._resolveDistro(mod, distroSpec);
+    const { distro, ociMeta } = await this._resolveDistro(mod, distroSpec);
     const mounts = await this._resolveMounts(mod, config.mounts);
 
     const createOpts = {
@@ -225,16 +231,26 @@ export class UnkernelBackend {
       id: config.id || randomUUID(),
       vm,
       mod,
-      distro: typeof distroSpec === "string" ? distroSpec : distroSpec?.name || "custom",
+      distro:
+        typeof distroSpec === "string"
+          ? distroSpec
+          : distroSpec?.oci || distroSpec?.name || "custom",
       memoryMiB,
       cpus,
       bootTimeMs,
+      ociDefaults: ociMeta
+        ? {
+            env: ociMeta.env || {},
+            cwd: ociMeta.workingDir || undefined,
+            user: ociMeta.user || undefined,
+          }
+        : null,
     });
   }
 }
 
 class UnkernelVMHandle {
-  constructor({ id, vm, mod, distro, memoryMiB, cpus, bootTimeMs }) {
+  constructor({ id, vm, mod, distro, memoryMiB, cpus, bootTimeMs, ociDefaults = null }) {
     this.id = id;
     this.backend = "unkernel";
     this._vm = vm;
@@ -243,7 +259,25 @@ class UnkernelVMHandle {
     this.memoryMiB = memoryMiB;
     this.cpus = cpus;
     this.bootTimeMs = bootTimeMs;
+    this._defaultEnv =
+      ociDefaults?.env && Object.keys(ociDefaults.env).length > 0 ? ociDefaults.env : null;
+    this._defaultCwd = ociDefaults?.cwd || undefined;
+    this._defaultUser = ociDefaults?.user || undefined;
     this.closed = false;
+  }
+
+  _mergeExecDefaults(opts = {}) {
+    const cwd = opts.cwd || this._defaultCwd;
+    const user = opts.user !== undefined ? opts.user : this._defaultUser;
+    const env =
+      this._defaultEnv || opts.env
+        ? { ...(this._defaultEnv || {}), ...(opts.env || {}) }
+        : undefined;
+    return {
+      ...(cwd ? { cwd } : {}),
+      ...(user !== undefined ? { user } : {}),
+      ...(env ? { env } : {}),
+    };
   }
 
   async exec(command, args = [], opts = {}) {
@@ -258,9 +292,7 @@ class UnkernelVMHandle {
     }
 
     const execOpts = {
-      ...(opts.cwd ? { cwd: opts.cwd } : {}),
-      ...(opts.user !== undefined ? { user: opts.user } : {}),
-      ...(opts.env ? { env: opts.env } : {}),
+      ...this._mergeExecDefaults(opts),
       ...(opts.input !== undefined ? { input: opts.input } : {}),
       signal: controller.signal,
     };
@@ -353,9 +385,7 @@ class UnkernelVMHandle {
     }
     const spawnOpts = {
       pty: false,
-      ...(opts.cwd ? { cwd: opts.cwd } : {}),
-      ...(opts.user !== undefined ? { user: opts.user } : {}),
-      ...(opts.env ? { env: opts.env } : {}),
+      ...this._mergeExecDefaults(opts),
     };
     const proc =
       args && args.length > 0
@@ -386,9 +416,7 @@ class UnkernelVMHandle {
       cols,
       rows,
       term: opts.term || "xterm-256color",
-      ...(opts.cwd ? { cwd: opts.cwd } : {}),
-      ...(opts.user !== undefined ? { user: opts.user } : {}),
-      ...(opts.env ? { env: opts.env } : {}),
+      ...this._mergeExecDefaults(opts),
       ...(opts.detachable ? { detachable: true } : {}),
     };
     return this._vm.spawn(opts.command || undefined, opts.args || undefined, ptyOpts);
@@ -463,7 +491,10 @@ export class MockBackend {
   async spawn(config = {}) {
     const startedAt = Date.now();
     const distroSpec = config.distro ?? this.defaultDistro;
-    const distro = typeof distroSpec === "string" ? distroSpec : distroSpec?.name || "custom";
+    const distro =
+      typeof distroSpec === "string"
+        ? distroSpec
+        : distroSpec?.oci || distroSpec?.name || "custom";
     const memoryMiB = config.memoryMiB ?? this.defaultMemoryMiB;
     const cpus = config.cpus ?? this.defaultCpus;
 

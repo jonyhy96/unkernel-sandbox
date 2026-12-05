@@ -42,6 +42,7 @@
 | **MCP Server & Web Playground** | ⚠️ External integration | ✅ **Built-in `usbx mcp` (stdio) + `POST /mcp` + local-hosted `xterm.js` Playground** | Drop-in ready for Claude Code / Cursor / Codex |
 | **Multi-Node K8s Orchestration & Gateway** | ✅ Native CRDs + Controller + standalone Ingress Gateway | ⚠️ Single-worker in-memory state (multi-replica uses Sidecar or StatefulSet + Router) | OpenSandbox has a much more mature cluster control plane |
 | **Binary File Streaming (`upload`/`download`)** | ✅ Native streaming HTTP | ⚠️ JSON/UTF-8 file endpoints | OpenSandbox is faster for large binary artifacts |
+| **OCI Image Support** | ✅ Any Docker/OCI image (`x86_64`/`arm64`) | ✅ **Direct OCI Registry v2 pull (`linux/arm64`)** — e.g. `python:3.12-alpine`, `ghcr.io/...`, zero Docker Daemon, auto-packed & cached as `erofs`/`ext4` | Supports multi-arch & ARM64 OCI registries without root/privileged mode (`x86_64`-only images rejected cleanly) |
 | **Native `x86_64`, Heavy Compiles, Chrome, GPU** | ✅ **Full native support** (Playwright, VNC, VS Code, CUDA) | ❌ `aarch64`/`riscv64` software emulation (`kwemu`) | Complementary workloads — use KVM/containers for heavy compute & GUI |
 
 ### Same-Cluster Kubernetes Benchmark (`kind` K8s v1.37)
@@ -139,7 +140,7 @@ import { Sandbox } from "unkernel-sandbox/sdk";
 
 const sandbox = await Sandbox.create({
   baseUrl: "http://127.0.0.1:8080",
-  image: "alpine",
+  image: "alpine", // or any linux/arm64 OCI image like "python:3.12-alpine" or "ghcr.io/org/app:v1"
   memoryMiB: 128,
   internet: true, // default: true (SSRF-guarded); set false for air-gapped
 });

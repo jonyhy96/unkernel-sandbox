@@ -9,6 +9,11 @@ export interface CustomDistroSpec {
   size?: number;
 }
 
+export interface OciImageSpec {
+  oci: string;
+  auth?: { username?: string; password?: string; token?: string };
+}
+
 export interface ExecOptions {
   args?: string[];
   cwd?: string;
@@ -104,8 +109,8 @@ export interface SandboxNetworkInfo {
 export interface SandboxCreateSpec {
   id?: string;
   tenantId?: string;
-  image?: string | CustomDistroSpec;
-  distro?: string | CustomDistroSpec;
+  image?: string | CustomDistroSpec | OciImageSpec;
+  distro?: string | CustomDistroSpec | OciImageSpec;
   memoryMiB?: number;
   cpus?: number;
   ttlMs?: number;
@@ -160,6 +165,37 @@ export class PolicyDeniedError extends SandboxError {}
 export class QuotaExceededError extends SandboxError {}
 export class ExecutionTimeoutError extends SandboxError {}
 export class BackendUnavailableError extends SandboxError {}
+
+export function isOciImageReference(spec: unknown): boolean;
+export function parseOciReference(rawRef: string): {
+  registry: string;
+  repository: string;
+  reference: string;
+  isDigest: boolean;
+  canonical: string;
+};
+export class OciImageResolver {
+  cacheDir: string;
+  constructor(options?: {
+    cacheDir?: string;
+    maxImageBytes?: number;
+    fetchImpl?: typeof fetch;
+    insecureRegistries?: string[];
+    defaultAuth?: { username?: string; password?: string; token?: string } | null;
+  });
+  resolve(imageSpec: string | OciImageSpec): Promise<{
+    name: string;
+    digest: string;
+    fsType: "erofs" | "ext4";
+    diskPath: string;
+    sizeBytes: number;
+    env: Record<string, string>;
+    workingDir: string | null;
+    user: string | null;
+    architecture: string;
+    fromCache: boolean;
+  }>;
+}
 
 export class UnkernelBackend {
   name: "unkernel";

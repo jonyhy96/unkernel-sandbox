@@ -3,6 +3,11 @@ FROM node:26-slim AS runtime
 
 WORKDIR /app
 
+# Install non-privileged rootfs packers (mkfs.erofs / mke2fs) for on-the-fly OCI image pull & caching
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends erofs-utils e2fsprogs ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
 # Built-in `node` user is uid=1000 / gid=1000, matching deploy/k8s/deployment.yaml runAsUser: 1000
 RUN mkdir -p /tmp/unkernel-cache && chown -R node:node /app /tmp/unkernel-cache
 

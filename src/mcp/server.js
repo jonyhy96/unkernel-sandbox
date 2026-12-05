@@ -17,7 +17,8 @@ export const MCP_TOOLS = [
       properties: {
         image: {
           type: "string",
-          description: "Base Linux image (e.g. 'alpine', 'debian', 'base'). Default: 'alpine'.",
+          description:
+            "Base Linux image: built-in ('alpine', 'debian', 'base') or any linux/arm64 OCI image (e.g. 'alpine:3.20', 'python:3.12-alpine', 'ghcr.io/org/app:v1'). Default: 'alpine'.",
         },
         memoryMiB: { type: "number", description: "Guest RAM limit in MiB (default: 128)." },
         cpus: { type: "number", description: "Guest vCPU count (default: 1)." },
