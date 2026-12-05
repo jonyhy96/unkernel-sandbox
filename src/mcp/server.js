@@ -4,7 +4,7 @@ import { Sandbox } from "../sdk/client.js";
 const PROTOCOL_VERSION = "2025-03-26";
 const SERVER_INFO = {
   name: "unkernel-sandbox",
-  version: "0.1.0",
+  version: "0.2.0",
 };
 
 export const MCP_TOOLS = [

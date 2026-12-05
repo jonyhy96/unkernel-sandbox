@@ -1,6 +1,6 @@
 {
   "name": "unkernel-sandbox",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zero-KVM WebAssembly Linux sandbox for AI Agents powered by pithings/unkernel — OpenSandbox-compatible API, zero-credential egress, S3/9p mounts, and Kubernetes-ready deployment.",
   "type": "module",
   "main": "./src/index.js",
