@@ -49,8 +49,43 @@ describe("Storage: MountGuard (Host S3 FUSE CSI protection)", () => {
         () => guard.resolveTenantPath("../etc", ""),
         PolicyDeniedError
       );
+
+      // Read-only server can NEVER be escalated to read-write by caller
+      const roNoEscalation = await guard.resolveTenantPath("tenant-a", "datasets", { readOnly: false });
+      assert.equal(roNoEscalation.readOnly, true);
     } finally {
       await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("supports read-write mode (--s3-fuse-rw) with safe tenant subdir auto-creation and per-mount readOnly override", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "usbx-mount-rw-"));
+    const outside = await fs.mkdtemp(path.join(os.tmpdir(), "usbx-mount-outside-"));
+    try {
+      const rwGuard = new MountGuard({ baseDir: root, readOnly: false, autoCreate: true });
+
+      // Automatically creates missing <baseDir>/team-a/runs/2026
+      const created = await rwGuard.resolveTenantPath("team-a", "runs/2026");
+      assert.equal(created.readOnly, false);
+      assert.ok(created.hostPath.endsWith(path.join("team-a", "runs", "2026")));
+      const stat = await fs.stat(created.hostPath);
+      assert.equal(stat.isDirectory(), true);
+
+      // Caller can opt into read-only for a specific mount on an RW server
+      const roOverride = await rwGuard.resolveTenantPath("team-a", "runs/2026", { readOnly: true });
+      assert.equal(roOverride.readOnly, true);
+
+      // Symlink escape is STILL blocked during autoCreate traversal
+      await fs.symlink(outside, path.join(root, "team-a", "evil-link"));
+      await assert.rejects(
+        () => rwGuard.resolveTenantPath("team-a", "evil-link/nested"),
+        PolicyDeniedError
+      );
+      // Confirm nothing was created inside `outside`
+      assert.deepEqual(await fs.readdir(outside), []);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+      await fs.rm(outside, { recursive: true, force: true });
     }
   });
 });

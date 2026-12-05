@@ -49,7 +49,8 @@ Usage:
     --max-sandboxes <128>                    Max concurrent active sandboxes
     --allow-domains <d1,d2>                  Comma-separated egress FQDN allowlist (empty = public internet w/ SSRF guard)
     --no-internet                            Disable default guest internet access (air-gapped by default)
-    --s3-fuse-dir <path>                     Host S3 FUSE CSI base directory for MountGuard
+    --s3-fuse-dir <path>                     Host S3 FUSE / CSI base directory for MountGuard (env: S3_FUSE_DIR)
+    --s3-fuse-rw                             Allow read-write mounts & auto-create tenant subdirs under --s3-fuse-dir (env: S3_FUSE_RW=true)
     --snapshot-dir <path>                    Disk directory for pause/resume snapshots (env: SNAPSHOT_DIR)
     --max-snapshot-mb <512>                  Total snapshot storage cap in MiB
     --api-key <token>                        Optional Bearer token (env: SANDBOX_API_KEY)
@@ -113,8 +114,15 @@ async function cmdServe(flags) {
   const vault = new CredentialVault();
   const egressBroker = new EgressBroker({ allowlist, vault });
   const llmProxy = new LlmProxy();
-  const mountGuard = flags["s3-fuse-dir"]
-    ? new MountGuard({ baseDir: flags["s3-fuse-dir"], readOnly: true })
+  const s3FuseDir = flags["s3-fuse-dir"] || process.env.S3_FUSE_DIR || null;
+  const s3FuseRw =
+    Boolean(flags["s3-fuse-rw"]) || process.env.S3_FUSE_RW === "true" || process.env.S3_FUSE_RW === "1";
+  const mountGuard = s3FuseDir
+    ? new MountGuard({
+        baseDir: s3FuseDir,
+        readOnly: !s3FuseRw,
+        autoCreate: s3FuseRw || Boolean(flags["s3-fuse-auto-create"]),
+      })
     : null;
 
   const snapshotDir = flags["snapshot-dir"] || process.env.SNAPSHOT_DIR || null;
@@ -155,7 +163,7 @@ async function cmdServe(flags) {
   server.listen(port, host, () => {
     const displayHost = host === "0.0.0.0" ? "127.0.0.1" : host;
     console.log(
-      `[unkernel-sandbox] listening on http://${host}:${port} (backend=${backend.name}, maxSandboxes=${maxSandboxes}, internet=${defaultInternet ? "on(ssrf-guarded)" : "off"}, allowlist=${allowlist.join(",") || "public"})`
+      `[unkernel-sandbox] listening on http://${host}:${port} (backend=${backend.name}, maxSandboxes=${maxSandboxes}, internet=${defaultInternet ? "on(ssrf-guarded)" : "off"}, allowlist=${allowlist.join(",") || "public"}${s3FuseDir ? `, s3Fuse=${s3FuseDir}(${s3FuseRw ? "rw" : "ro"})` : ""})`
     );
     console.log(`[unkernel-sandbox] Web Playground: http://${displayHost}:${port}/playground`);
     console.log(`[unkernel-sandbox] MCP HTTP endpoint: http://${displayHost}:${port}/mcp`);

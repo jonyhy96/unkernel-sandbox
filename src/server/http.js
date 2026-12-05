@@ -243,9 +243,16 @@ export function createSandboxServer({
             if (!guestPath.startsWith("/") || guestPath.includes("..")) {
               throw new PolicyDeniedError(`Invalid guest mount path '${guestPath}'`, { guestPath });
             }
-            if (typeof mountSpec !== "string") {
+            const isStringSubpath = typeof mountSpec === "string";
+            const isSubpathObj =
+              mountSpec &&
+              typeof mountSpec === "object" &&
+              !Array.isArray(mountSpec) &&
+              typeof mountSpec.subpath === "string" &&
+              !("hostPath" in mountSpec);
+            if (!isStringSubpath && !isSubpathObj) {
               throw new PolicyDeniedError(
-                "HTTP API only allows relative string subpaths in 'mounts'; object hostPath mounts are forbidden",
+                "HTTP API only allows relative string subpaths or { subpath, readOnly } in 'mounts'; hostPath mounts are forbidden",
                 { guestPath }
               );
             }

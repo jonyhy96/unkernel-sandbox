@@ -26,6 +26,11 @@ export const MCP_TOOLS = [
           type: "boolean",
           description: "Enable SSRF-guarded guest internet access via eth0 (default: true).",
         },
+        mounts: {
+          type: "object",
+          description:
+            "Optional 9p directory mounts mapped to relative tenant subpaths under the server's --s3-fuse-dir (e.g. { '/mnt/data': 'datasets' } or { '/mnt/data': { subpath: 'datasets', readOnly: true } }).",
+        },
         network: {
           type: "object",
           description: "Optional opt-in SandboxMesh virtual TCP network.",

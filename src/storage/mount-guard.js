@@ -14,7 +14,8 @@ export class MountGuard {
   /**
    * @param {object} options
    * @param {string} options.baseDir - Host root where S3 FUSE CSI is mounted
-   * @param {boolean} [options.readOnly]
+   * @param {boolean} [options.readOnly] - Force read-only mounts (default: true)
+   * @param {boolean} [options.autoCreate] - Automatically create missing `<baseDir>/<tenantId>/<subpath>` directories safely (default: `!readOnly`)
    */
   constructor(options) {
     if (!options?.baseDir) {
@@ -22,14 +23,75 @@ export class MountGuard {
     }
     this.baseDir = path.resolve(options.baseDir);
     this.readOnly = options.readOnly ?? true;
+    this.autoCreate = options.autoCreate ?? !this.readOnly;
+  }
+
+  async _ensureSafeSubdirs(baseReal, tenantRoot, subSegments) {
+    // 1. Ensure tenantRoot exists without traversing a symlink outside baseReal
+    await this._ensureSingleDir(tenantRoot, baseReal, "Tenant root");
+    const tenantReal = await fs.realpath(tenantRoot);
+    if (tenantReal !== baseReal && !tenantReal.startsWith(`${baseReal}${path.sep}`)) {
+      throw new PolicyDeniedError("Tenant root escapes base directory");
+    }
+
+    // 2. Walk each subpath segment strictly inside tenantReal
+    let cur = tenantReal;
+    for (const seg of subSegments) {
+      cur = path.join(cur, seg);
+      await this._ensureSingleDir(cur, tenantReal, `Subpath segment '${seg}'`);
+    }
+    return tenantReal;
+  }
+
+  async _ensureSingleDir(dirPath, boundaryReal, label) {
+    try {
+      const st = await fs.lstat(dirPath);
+      if (st.isSymbolicLink()) {
+        const resolved = await fs.realpath(dirPath);
+        if (resolved !== boundaryReal && !resolved.startsWith(`${boundaryReal}${path.sep}`)) {
+          throw new PolicyDeniedError(`Symlink escape blocked: ${label} resolves outside tenant root`);
+        }
+      } else if (!st.isDirectory()) {
+        throw new PolicyDeniedError(`${label} exists and is not a directory`);
+      }
+    } catch (err) {
+      if (err instanceof PolicyDeniedError) throw err;
+      if (err?.code === "ENOENT") {
+        try {
+          await fs.mkdir(dirPath, { recursive: false });
+        } catch (mkErr) {
+          if (mkErr?.code !== "EEXIST") throw mkErr;
+        }
+      } else {
+        throw err;
+      }
+    }
   }
 
   /**
    * Resolve a requested relative subpath confined strictly within `<baseDir>/<tenantId>`.
+   *
+   * @param {string} tenantId
+   * @param {string} [requestedSubpath]
+   * @param {object} [opts]
+   * @param {boolean} [opts.readOnly] - Optional per-mount read-only override (cannot escalate RO server to RW)
    */
-  async resolveTenantPath(tenantId, requestedSubpath = "") {
-    if (!tenantId || !/^[a-zA-Z0-9._-]+$/.test(tenantId)) {
+  async resolveTenantPath(tenantId, requestedSubpath = "", opts = {}) {
+    if (!tenantId || tenantId === "." || tenantId === ".." || !/^[a-zA-Z0-9._-]+$/.test(tenantId)) {
       throw new PolicyDeniedError(`Invalid tenantId '${tenantId}'`, { tenantId });
+    }
+
+    const rawSub = String(requestedSubpath || "");
+    if (rawSub.includes("\0")) {
+      throw new PolicyDeniedError("Invalid null byte in mount subpath");
+    }
+    const cleanSub = rawSub.replace(/^\/+/, "");
+    const rawSegments = cleanSub.split(/[\\/]+/).filter(Boolean);
+    if (rawSegments.some((seg) => seg === "." || seg === "..")) {
+      throw new PolicyDeniedError(
+        `Path traversal blocked: '${requestedSubpath}' escapes tenant '${tenantId}'`,
+        { tenantId, requestedSubpath }
+      );
     }
 
     const baseReal = await fs.realpath(this.baseDir);
@@ -38,14 +100,16 @@ export class MountGuard {
       throw new PolicyDeniedError("Tenant root escapes base directory");
     }
 
-    const cleanSub = String(requestedSubpath || "").replace(/^\/+/, "");
-    const candidate = path.resolve(tenantRoot, cleanSub);
-
+    const candidate = path.resolve(tenantRoot, rawSegments.join(path.sep));
     if (candidate !== tenantRoot && !candidate.startsWith(`${tenantRoot}${path.sep}`)) {
       throw new PolicyDeniedError(
         `Path traversal blocked: '${requestedSubpath}' escapes tenant '${tenantId}'`,
         { tenantId, requestedSubpath }
       );
+    }
+
+    if (this.autoCreate) {
+      await this._ensureSafeSubdirs(baseReal, tenantRoot, rawSegments);
     }
 
     // Verify canonical realpath to catch symlink escapes pointing outside tenantRoot
@@ -58,9 +122,12 @@ export class MountGuard {
       );
     }
 
+    // Server-side readOnly=true can NEVER be downgraded to readOnly=false by a client request
+    const effectiveReadOnly = this.readOnly ? true : opts.readOnly === true;
+
     return {
       hostPath: targetReal,
-      readOnly: this.readOnly,
+      readOnly: effectiveReadOnly,
       tenantId,
       [MOUNT_GUARD_APPROVED]: true,
     };

@@ -46,9 +46,11 @@ spec:
             - "/tmp/unkernel-snapshots"
             - "--prewarm"
             - "2"
-            # Uncomment when mounting S3 FUSE CSI volume below:
+            # Uncomment when mounting S3 FUSE / JuiceFS CSI PVC below:
             # - "--s3-fuse-dir"
             # - "/mnt/s3-csi"
+            # Add "--s3-fuse-rw" to allow read-write 9p mounts & auto-create tenant subdirs:
+            # - "--s3-fuse-rw"
           ports:
             - name: http
               containerPort: 8080
@@ -97,7 +99,7 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
-            # Example: mount an S3 FUSE CSI PVC (e.g. AWS Mountpoint for S3 / JuiceFS)
+            # Example: mount an S3 FUSE / JuiceFS CSI PVC (remove readOnly: true when using --s3-fuse-rw)
             # - name: s3-csi-data
             #   mountPath: /mnt/s3-csi
             #   readOnly: true

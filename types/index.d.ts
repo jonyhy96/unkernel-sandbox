@@ -291,8 +291,14 @@ export class SandboxMesh {
 }
 
 export class MountGuard {
-  constructor(options: { baseDir: string; readOnly?: boolean });
-  resolveTenantPath(tenantId: string, requestedSubpath?: string): Promise<{ hostPath: string; readOnly: boolean; tenantId: string }>;
+  readOnly: boolean;
+  autoCreate: boolean;
+  constructor(options: { baseDir: string; readOnly?: boolean; autoCreate?: boolean });
+  resolveTenantPath(
+    tenantId: string,
+    requestedSubpath?: string,
+    opts?: { readOnly?: boolean }
+  ): Promise<{ hostPath: string; readOnly: boolean; tenantId: string }>;
 }
 
 export interface S3LikeClient {

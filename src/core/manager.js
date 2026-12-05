@@ -120,6 +120,23 @@ export class SandboxManager {
             tenantId,
             mountSpec
           );
+        } else if (
+          mountSpec &&
+          typeof mountSpec === "object" &&
+          typeof mountSpec.subpath === "string" &&
+          !("hostPath" in mountSpec)
+        ) {
+          if (!this.mountGuard) {
+            throw new PolicyDeniedError(
+              "Host directory mounts are disabled (no MountGuard configured)",
+              { guestPath }
+            );
+          }
+          resolvedMounts[guestPath] = await this.mountGuard.resolveTenantPath(
+            tenantId,
+            mountSpec.subpath,
+            { readOnly: mountSpec.readOnly }
+          );
         } else if (mountSpec && typeof mountSpec === "object" && "hostPath" in mountSpec) {
           if (mountSpec[MOUNT_GUARD_APPROVED] !== true) {
             throw new PolicyDeniedError(

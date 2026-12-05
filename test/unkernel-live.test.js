@@ -6,6 +6,7 @@ import path from "node:path";
 import {
   createSandboxServer,
   detectJspiSupport,
+  MountGuard,
   Sandbox,
   SandboxManager,
   SnapshotStore,
@@ -289,6 +290,46 @@ describe("Live: Real pithings/unkernel Linux 7.x Wasm VM", { skip: !liveEnabled 
       await manager.kill(isolated.id);
     } finally {
       await manager.close();
+    }
+  });
+
+  it("mounts host CSI directory into Alpine via 9p in RW mode with auto-created tenant subdir and RO override", async () => {
+    const csiBase = await fs.mkdtemp(path.join(os.tmpdir(), "usbx-csi-live-"));
+    const mountGuard = new MountGuard({ baseDir: csiBase, readOnly: false, autoCreate: true });
+    const manager = new SandboxManager({
+      backend: new UnkernelBackend({ defaultDistro: "alpine", defaultMemoryMiB: 128 }),
+      mountGuard,
+    });
+    try {
+      const sbx = await manager.create({
+        image: "alpine",
+        tenantId: "team-a",
+        internet: false,
+        mounts: {
+          "/mnt/rw": "outputs/run1",
+          "/mnt/ro": { subpath: "outputs/run1", readOnly: true },
+        },
+      });
+
+      // Write inside Alpine to the RW 9p mount and verify persistence on host CSI directory
+      const writeRes = await manager.exec(sbx.id, "echo persisted-via-9p > /mnt/rw/result.txt");
+      assert.equal(writeRes.exitCode, 0, `Expected 9p RW write to succeed, stderr=${writeRes.stderr}`);
+
+      const hostFile = path.join(csiBase, "team-a", "outputs", "run1", "result.txt");
+      assert.equal((await fs.readFile(hostFile, "utf8")).trim(), "persisted-via-9p");
+
+      // Verify RO mount sees the file but blocks writes (EROFS)
+      const readRo = await manager.exec(sbx.id, "cat /mnt/ro/result.txt");
+      assert.equal(readRo.exitCode, 0);
+      assert.equal(readRo.stdout.trim(), "persisted-via-9p");
+
+      const writeRo = await manager.exec(sbx.id, "echo nope > /mnt/ro/bad.txt");
+      assert.notEqual(writeRo.exitCode, 0);
+
+      await manager.kill(sbx.id);
+    } finally {
+      await manager.close();
+      await fs.rm(csiBase, { recursive: true, force: true });
     }
   });
 });
