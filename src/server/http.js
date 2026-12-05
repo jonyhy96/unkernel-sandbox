@@ -154,6 +154,7 @@ export function createSandboxServer({
       if (pathname === "/v1/stats" && method === "GET") {
         return sendJson(res, 200, {
           ...manager.stats(),
+          defaultInternet: manager.defaultInternet,
           meshPeers: manager.mesh ? manager.mesh.listPeers().length : 0,
           egressAllowlist: egressBroker ? egressBroker.allowlist : [],
           llmMode: agentRuntime?.llmProxy?.apiKey

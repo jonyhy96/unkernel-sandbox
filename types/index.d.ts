@@ -111,6 +111,7 @@ export interface SandboxCreateSpec {
   ttlMs?: number;
   snapshotId?: string;
   mounts?: Record<string, string | object>;
+  internet?: boolean;
   network?: string | SandboxNetworkSpec;
   egressPolicy?: { allowlist?: string[]; denylist?: string[] };
   metadata?: Record<string, unknown>;
@@ -127,6 +128,7 @@ export interface SandboxInfo {
   bootTimeMs: number;
   fromWarmPool: boolean;
   mounts: string[];
+  internet: boolean;
   network: SandboxNetworkInfo | null;
   snapshotId: string | null;
   metadata: Record<string, unknown>;
@@ -202,6 +204,7 @@ export class SandboxManager {
     egressBroker?: EgressBroker | null;
     llmProxy?: LlmProxy | null;
     mesh?: SandboxMesh;
+    defaultInternet?: boolean;
   });
   mesh: SandboxMesh;
   create(spec?: SandboxCreateSpec): Promise<SandboxInfo>;

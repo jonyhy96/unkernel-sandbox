@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { SwitchableNetBackend } from "../security/net-policy.js";
 import { QuotaExceededError } from "./errors.js";
 
 /**
@@ -140,13 +141,14 @@ export class WarmPool {
     };
   }
 
-  _key({ distro = "alpine", memoryMiB = 128, cpus = 1 }) {
+  _key({ distro = "alpine", memoryMiB = 128, cpus = 1, hasNet = false }) {
     const distroName = typeof distro === "string" ? distro : distro?.name || "custom";
-    return `${distroName}:${memoryMiB}:${cpus}`;
+    return `${distroName}:${memoryMiB}:${cpus}:${hasNet ? "net" : "isolated"}`;
   }
 
   async prewarm(template, count = 1) {
-    const key = this._key(template);
+    const hasNet = Boolean(template.hasNet);
+    const key = this._key({ ...template, hasNet });
     const bucket = this._buckets.get(key) || [];
     this._buckets.set(key, bucket);
 
@@ -154,11 +156,17 @@ export class WarmPool {
     const tasks = [];
     for (let i = 0; i < needed; i++) {
       tasks.push(
-        this.backend.spawn({
-          distro: template.distro,
-          memoryMiB: template.memoryMiB,
-          cpus: template.cpus,
-        })
+        (async () => {
+          const netSwitch = hasNet ? new SwitchableNetBackend(null) : undefined;
+          const vm = await this.backend.spawn({
+            distro: template.distro,
+            memoryMiB: template.memoryMiB,
+            cpus: template.cpus,
+            ...(netSwitch ? { net: netSwitch } : {}),
+          });
+          if (netSwitch) vm._netSwitch = netSwitch;
+          return vm;
+        })()
       );
     }
     const vms = await Promise.all(tasks);
@@ -170,21 +178,29 @@ export class WarmPool {
   }
 
   /**
-   * Acquire a pre-warmed VM if the caller has no custom mounts/net/restore requirements.
+   * Acquire a pre-warmed VM if the caller has no custom mounts/restore requirements.
+   * For networked VMs (`config.net`), binds the sandbox's NetBackend onto the VM's SwitchableNetBackend.
    */
   async acquire(config) {
     const hasCustomMounts = config.mounts && Object.keys(config.mounts).length > 0;
-    if (config.restore || hasCustomMounts || config.net) {
+    if (config.restore || hasCustomMounts) {
       this.metrics.misses++;
       return { vm: await this.backend.spawn(config), fromPool: false };
     }
 
-    const key = this._key(config);
+    const hasNet = Boolean(config.net);
+    const key = this._key({ ...config, hasNet });
     const bucket = this._buckets.get(key);
     if (bucket && bucket.length > 0) {
       const vm = bucket.shift();
+      if (hasNet && vm._netSwitch) {
+        vm._netSwitch.setTarget(config.net);
+      }
       this.metrics.hits++;
-      this.prewarm(config, 1).catch(() => {});
+      this.prewarm(
+        { distro: config.distro, memoryMiB: config.memoryMiB, cpus: config.cpus, hasNet },
+        1
+      ).catch(() => {});
       return { vm, fromPool: true };
     }
 

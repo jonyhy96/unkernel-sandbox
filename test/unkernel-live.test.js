@@ -243,4 +243,52 @@ describe("Live: Real pithings/unkernel Linux 7.x Wasm VM", { skip: !liveEnabled 
       await new Promise((resolve) => server.close(resolve));
     }
   });
+
+  it("enables SSRF-guarded internet by default on Alpine (with WarmPool hit) and blocks metadata/loopback/air-gapped", async () => {
+    const manager = new SandboxManager({
+      backend: new UnkernelBackend({ defaultDistro: "alpine", defaultMemoryMiB: 128 }),
+    });
+    try {
+      // Prewarm a networked Alpine VM and verify WarmPool hit works with default internet
+      await manager.warmPool.prewarm({ distro: "alpine", memoryMiB: 128, cpus: 1, hasNet: true }, 1);
+      const sbx = await manager.create({ image: "alpine", memoryMiB: 128 });
+      assert.equal(sbx.internet, true);
+      assert.equal(sbx.fromWarmPool, true);
+
+      // 1. Public internet works inside guest Linux (`eth0` + DNS)
+      const web = await manager.exec(sbx.id, "wget -qO- -T 8 http://example.com | head -n 5", {
+        timeoutMs: 12_000,
+      });
+      assert.equal(web.exitCode, 0, `Expected public HTTP fetch to succeed, stderr=${web.stderr}`);
+      assert.match(web.stdout, /Example Domain/);
+
+      // 2. SSRF targets (cloud metadata & internal K8s DNS) are blocked at NIC level
+      const meta = await manager.exec(
+        sbx.id,
+        "wget -qO- -T 3 http://169.254.169.254/latest/meta-data/",
+        { timeoutMs: 8_000 }
+      );
+      assert.notEqual(meta.exitCode, 0);
+
+      const k8sDns = await manager.exec(
+        sbx.id,
+        "wget -qO- -T 3 http://kubernetes.default.svc.cluster.local/api",
+        { timeoutMs: 8_000 }
+      );
+      assert.notEqual(k8sDns.exitCode, 0);
+
+      await manager.kill(sbx.id);
+
+      // 3. Explicit air-gapped mode (`internet: false`) has no eth0 / no outbound access
+      const isolated = await manager.create({ image: "alpine", memoryMiB: 128, internet: false });
+      assert.equal(isolated.internet, false);
+      const offline = await manager.exec(isolated.id, "wget -qO- -T 2 http://example.com", {
+        timeoutMs: 8_000,
+      });
+      assert.notEqual(offline.exitCode, 0);
+      await manager.kill(isolated.id);
+    } finally {
+      await manager.close();
+    }
+  });
 });

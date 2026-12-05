@@ -7,6 +7,7 @@ import {
 } from "./errors.js";
 import { SnapshotStore, WarmPool } from "./pool.js";
 import { normalizeNetworkSpec, SandboxMesh } from "../security/mesh.js";
+import { composeNetBackends } from "../security/net-policy.js";
 import { MOUNT_GUARD_APPROVED } from "../storage/mount-guard.js";
 
 /**
@@ -41,6 +42,8 @@ export class SandboxManager {
     this.egressBroker = options.egressBroker || null;
     this.llmProxy = options.llmProxy || null;
     this.mesh = options.mesh || new SandboxMesh();
+    this.defaultInternet =
+      options.defaultInternet !== undefined ? Boolean(options.defaultInternet) : true;
 
     this.snapshots = options.snapshots || new SnapshotStore();
     this.warmPool = options.warmPool || new WarmPool(this.backend);
@@ -140,6 +143,7 @@ export class SandboxManager {
       restoreSnapshot = snap;
     }
 
+    const internet = spec.internet !== undefined ? Boolean(spec.internet) : this.defaultInternet;
     const networkSpec = normalizeNetworkSpec(spec.network, id);
     let meshAllocation = null;
     if (networkSpec) {
@@ -152,6 +156,19 @@ export class SandboxManager {
       });
     }
 
+    let netBackend = null;
+    try {
+      netBackend = await this._buildNetBackend({
+        sandboxId: id,
+        internet,
+        egressPolicy: spec.egressPolicy || null,
+        meshBackend: meshAllocation?.netBackend || null,
+      });
+    } catch (err) {
+      if (meshAllocation) this.mesh.releasePeer(id);
+      throw err;
+    }
+
     let vm;
     let fromPool;
     try {
@@ -161,12 +178,13 @@ export class SandboxManager {
         memoryMiB,
         cpus,
         mounts: resolvedMounts,
-        net: meshAllocation?.netBackend,
+        net: netBackend || undefined,
         restore: restoreSnapshot,
       });
       vm = acquired.vm;
       fromPool = acquired.fromPool;
     } catch (err) {
+      netBackend?.close?.();
       if (meshAllocation) this.mesh.releasePeer(id);
       throw err;
     }
@@ -187,6 +205,7 @@ export class SandboxManager {
       bootTimeMs: vm.bootTimeMs,
       fromWarmPool: fromPool,
       mounts: Object.keys(resolvedMounts),
+      internet,
       network: meshAllocation ? meshAllocation.peer : null,
       egressPolicy: spec.egressPolicy || null,
       metadata: spec.metadata || {},
@@ -196,12 +215,37 @@ export class SandboxManager {
       snapshotId: null,
       _vm: vm,
       _mountsObj: resolvedMounts,
-      _netBackend: meshAllocation ? meshAllocation.netBackend : null,
+      _meshNetBackend: meshAllocation ? meshAllocation.netBackend : null,
+      _netBackend: netBackend,
       _activePtys: new Set(),
     };
 
     this._sandboxes.set(id, record);
     return this._publicView(record);
+  }
+
+  async _buildNetBackend({ sandboxId, internet, egressPolicy, meshBackend }) {
+    let internetBackend = null;
+    if (internet && typeof this.backend.createInternetNetBackend === "function") {
+      const allowlist =
+        egressPolicy?.allowlist ??
+        (this.egressBroker?.allowlist?.length ? this.egressBroker.allowlist : []);
+      const denylist = [
+        ...(this.egressBroker?.denylist || []),
+        ...(egressPolicy?.denylist || []),
+      ];
+      internetBackend = await this.backend.createInternetNetBackend({
+        sandboxId,
+        allowlist,
+        denylist,
+        auditLog: this.egressBroker?.auditLog || null,
+      });
+    }
+    return composeNetBackends({
+      meshBackend,
+      internetBackend,
+      meshDomain: this.mesh.domain,
+    });
   }
 
   _require(sandboxId, allowedStates = null) {
@@ -225,6 +269,7 @@ export class SandboxManager {
       bootTimeMs: rec.bootTimeMs,
       fromWarmPool: rec.fromWarmPool,
       mounts: rec.mounts,
+      internet: rec.internet,
       network: rec.network,
       snapshotId: rec.snapshotId,
       metadata: rec.metadata,
@@ -342,6 +387,9 @@ export class SandboxManager {
     if (rec._activePtys) {
       rec._activePtys.clear();
     }
+    rec._netBackend?.close?.();
+    rec._vm?._netSwitch?.close?.();
+    rec._netBackend = null;
     await rec._vm.destroy();
     rec._vm = null;
     rec.status = "paused";
@@ -358,19 +406,32 @@ export class SandboxManager {
     if (!snap) {
       throw new SandboxNotFoundError(rec.snapshotId);
     }
-    const vm = await this.backend.spawn({
-      id: rec.id,
-      distro: rec.distro,
-      memoryMiB: rec.memoryMiB,
-      cpus: snap.cpus ?? rec.cpus,
-      mounts: rec._mountsObj,
-      net: rec._netBackend || undefined,
-      restore: snap,
+    const netBackend = await this._buildNetBackend({
+      sandboxId: rec.id,
+      internet: rec.internet,
+      egressPolicy: rec.egressPolicy,
+      meshBackend: rec._meshNetBackend || null,
     });
+    let vm;
+    try {
+      vm = await this.backend.spawn({
+        id: rec.id,
+        distro: rec.distro,
+        memoryMiB: rec.memoryMiB,
+        cpus: snap.cpus ?? rec.cpus,
+        mounts: rec._mountsObj,
+        net: netBackend || undefined,
+        restore: snap,
+      });
+    } catch (err) {
+      netBackend?.close?.();
+      throw err;
+    }
     const oldSnapshotId = rec.snapshotId;
     vm.id = rec.id;
     rec._vm = vm;
-    if (rec._netBackend) {
+    rec._netBackend = netBackend;
+    if (rec._meshNetBackend) {
       this.mesh.attachVm(rec.id, vm);
     }
     rec.status = "running";
@@ -391,6 +452,9 @@ export class SandboxManager {
       }
       rec._activePtys.clear();
     }
+    rec._netBackend?.close?.();
+    rec._vm?._netSwitch?.close?.();
+    rec._netBackend = null;
     if (rec._vm) {
       await rec._vm.destroy();
       rec._vm = null;

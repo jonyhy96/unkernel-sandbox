@@ -599,6 +599,13 @@ export function renderPlaygroundHtml() {
             Mesh Hostname
             <input id="netHostInput" type="text" value="" placeholder="e.g. server" />
           </label>
+          <label style="grid-column: 1 / -1">
+            Internet Access (Guest eth0)
+            <select id="internetSelect">
+              <option value="true" selected>Enabled (SSRF-guarded public internet)</option>
+              <option value="false">Disabled (air-gapped)</option>
+            </select>
+          </label>
         </div>
         <button id="createBtn" class="primary" style="width: 100%">+ Create Sandbox</button>
       </div>
@@ -641,8 +648,8 @@ export function renderPlaygroundHtml() {
           <div id="ssePresets" class="row" style="gap: 6px">
             <button class="sm preset-cmd" data-cmd="uname -a">uname -a</button>
             <button class="sm preset-cmd" data-cmd="id && pwd && ls -la">id &amp; ls</button>
+            <button class="sm preset-cmd" data-cmd="wget -qO- -T 5 http://example.com | head -c 200">test internet</button>
             <button class="sm preset-cmd" data-cmd="for i in 1 2 3 4 5; do echo tick $i; sleep 0.25; done">stream ticks</button>
-            <button class="sm preset-cmd" data-cmd="cat /etc/os-release 2>/dev/null || ls /">os-release</button>
           </div>
           <div id="ptyControls" class="row hidden" style="gap: 6px">
             <button id="ptyConnectBtn" type="button" class="sm primary">Connect PTY</button>
@@ -958,8 +965,9 @@ export function renderPlaygroundHtml() {
         const meta = document.createElement("div");
         meta.className = "sbx-meta";
         const netLabel = sbx.network ? " · " + sbx.network.fqdn + " (" + sbx.network.ip + ")" : "";
+        const inetLabel = sbx.internet === false ? " · air-gapped" : " · internet";
         meta.textContent =
-          sbx.distro + " · " + sbx.memoryMiB + "MiB · " + sbx.cpus + " vCPU · boot " + sbx.bootTimeMs + "ms" + netLabel;
+          sbx.distro + " · " + sbx.memoryMiB + "MiB · " + sbx.cpus + " vCPU · boot " + sbx.bootTimeMs + "ms" + inetLabel + netLabel;
 
         const actions = document.createElement("div");
         actions.className = "sbx-actions";
@@ -1024,11 +1032,13 @@ export function renderPlaygroundHtml() {
       try {
         const netId = $("netIdInput").value.trim();
         const netHost = $("netHostInput").value.trim();
+        const internet = $("internetSelect").value !== "false";
         const created = await api("POST", "/v1/sandboxes", {
           image: $("distroSelect").value,
           memoryMiB: Number($("memInput").value) || 128,
           cpus: Number($("cpuInput").value) || 1,
           tenantId: $("tenantInput").value.trim() || "default",
+          internet,
           ...(netId ? { network: { id: netId, ...(netHost ? { hostname: netHost } : {}) } } : {}),
         });
         state.selectedId = created.id;

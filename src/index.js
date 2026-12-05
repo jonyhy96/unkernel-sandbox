@@ -13,6 +13,15 @@ export { CredentialVault } from "./security/vault.js";
 export { EgressBroker } from "./security/egress.js";
 export { LlmProxy } from "./security/llm-proxy.js";
 export { normalizeNetworkSpec, SandboxMesh } from "./security/mesh.js";
+export {
+  composeNetBackends,
+  createGuardedInternetBackend,
+  evaluateHostnamePolicy,
+  isAllowedEgressIp,
+  isBlockedInternalHostname,
+  matchDomainRule,
+  SwitchableNetBackend,
+} from "./security/net-policy.js";
 export { MountGuard } from "./storage/mount-guard.js";
 export { InMemoryS3Client, S3VirtualFs } from "./storage/s3-vfs.js";
 export { AgentRuntime } from "./agent/runtime.js";

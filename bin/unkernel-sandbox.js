@@ -47,7 +47,8 @@ Usage:
     --host <0.0.0.0>                         Bind host (env: HOST)
     --backend <auto|unkernel|mock>           Sandbox runtime backend (default: auto)
     --max-sandboxes <128>                    Max concurrent active sandboxes
-    --allow-domains <d1,d2>                  Comma-separated egress FQDN allowlist
+    --allow-domains <d1,d2>                  Comma-separated egress FQDN allowlist (empty = public internet w/ SSRF guard)
+    --no-internet                            Disable default guest internet access (air-gapped by default)
     --s3-fuse-dir <path>                     Host S3 FUSE CSI base directory for MountGuard
     --snapshot-dir <path>                    Disk directory for pause/resume snapshots (env: SNAPSHOT_DIR)
     --max-snapshot-mb <512>                  Total snapshot storage cap in MiB
@@ -123,9 +124,13 @@ async function cmdServe(flags) {
     maxTotalBytes: maxSnapshotMb * 1024 * 1024,
   });
 
+  const defaultInternet =
+    !flags["no-internet"] && process.env.SANDBOX_INTERNET !== "false";
+
   const manager = new SandboxManager({
     backend,
     maxSandboxes,
+    defaultInternet,
     mountGuard,
     snapshots,
     egressBroker,
@@ -150,7 +155,7 @@ async function cmdServe(flags) {
   server.listen(port, host, () => {
     const displayHost = host === "0.0.0.0" ? "127.0.0.1" : host;
     console.log(
-      `[unkernel-sandbox] listening on http://${host}:${port} (backend=${backend.name}, maxSandboxes=${maxSandboxes}, allowlist=${allowlist.join(",") || "deny-all"})`
+      `[unkernel-sandbox] listening on http://${host}:${port} (backend=${backend.name}, maxSandboxes=${maxSandboxes}, internet=${defaultInternet ? "on(ssrf-guarded)" : "off"}, allowlist=${allowlist.join(",") || "public"})`
     );
     console.log(`[unkernel-sandbox] Web Playground: http://${displayHost}:${port}/playground`);
     console.log(`[unkernel-sandbox] MCP HTTP endpoint: http://${displayHost}:${port}/mcp`);
@@ -158,7 +163,15 @@ async function cmdServe(flags) {
     const prewarmCount = Number.parseInt(flags.prewarm || "0", 10);
     if (prewarmCount > 0) {
       manager.warmPool
-        .prewarm({ distro: flags["prewarm-image"] || "base", memoryMiB: 128, cpus: 1 }, prewarmCount)
+        .prewarm(
+          {
+            distro: flags["prewarm-image"] || "alpine",
+            memoryMiB: 128,
+            cpus: 1,
+            hasNet: defaultInternet,
+          },
+          prewarmCount
+        )
         .then((n) => console.log(`[unkernel-sandbox] WarmPool prewarmed ${n} instance(s)`))
         .catch((err) => console.error(`[unkernel-sandbox] WarmPool prewarm failed: ${err.message}`));
     }

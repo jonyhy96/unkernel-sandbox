@@ -22,6 +22,10 @@ export const MCP_TOOLS = [
         memoryMiB: { type: "number", description: "Guest RAM limit in MiB (default: 128)." },
         cpus: { type: "number", description: "Guest vCPU count (default: 1)." },
         tenantId: { type: "string", description: "Tenant isolation identifier (default: 'default')." },
+        internet: {
+          type: "boolean",
+          description: "Enable SSRF-guarded guest internet access via eth0 (default: true).",
+        },
         network: {
           type: "object",
           description: "Optional opt-in SandboxMesh virtual TCP network.",

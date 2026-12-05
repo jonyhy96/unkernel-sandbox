@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
+import { createGuardedInternetBackend } from "../security/net-policy.js";
 import {
   BackendUnavailableError,
   ExecutionTimeoutError,
@@ -122,6 +123,27 @@ export class UnkernelBackend {
       })();
     }
     return this._modPromise;
+  }
+
+  async createInternetNetBackend({
+    sandboxId,
+    allowlist = [],
+    denylist = [],
+    auditLog = null,
+  } = {}) {
+    const mod = await this._loadModule();
+    if (typeof mod.directBackend !== "function") {
+      return null;
+    }
+    const inner = mod.directBackend();
+    return createGuardedInternetBackend({
+      inner,
+      policyBackendFn: typeof mod.policyBackend === "function" ? mod.policyBackend : null,
+      sandboxId,
+      allowlist,
+      denylist,
+      auditLog,
+    });
   }
 
   async _resolveDistro(mod, distroSpec) {
