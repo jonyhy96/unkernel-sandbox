@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { PolicyDeniedError } from "../core/errors.js";
+import { PolicyDeniedError, SandboxError } from "../core/errors.js";
 
 /** Non-serializable symbol proving a hostPath mount passed MountGuard validation. */
 export const MOUNT_GUARD_APPROVED = Symbol("unkernel.mountGuardApproved");
@@ -108,13 +108,35 @@ export class MountGuard {
       );
     }
 
+    // Fail fast with 403 when caller explicitly requests writable mount on a read-only server
+    if (this.readOnly && opts.readOnly === false) {
+      throw new PolicyDeniedError(
+        "Writable mounts are disabled on this server (start with --s3-fuse-rw or set S3_FUSE_RW=true, or request readOnly: true)",
+        { tenantId, requestedSubpath }
+      );
+    }
+
     if (this.autoCreate) {
       await this._ensureSafeSubdirs(baseReal, tenantRoot, rawSegments);
     }
 
     // Verify canonical realpath to catch symlink escapes pointing outside tenantRoot
-    const tenantReal = await fs.realpath(tenantRoot);
-    const targetReal = await fs.realpath(candidate);
+    let tenantReal;
+    let targetReal;
+    try {
+      tenantReal = await fs.realpath(tenantRoot);
+      targetReal = await fs.realpath(candidate);
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        throw new SandboxError(
+          `Mount subpath '${requestedSubpath || "/"}' does not exist for tenant '${tenantId}' (enable --s3-fuse-rw to auto-create tenant directories)`,
+          "MOUNT_PATH_NOT_FOUND",
+          404,
+          { tenantId, requestedSubpath }
+        );
+      }
+      throw err;
+    }
     if (targetReal !== tenantReal && !targetReal.startsWith(`${tenantReal}${path.sep}`)) {
       throw new PolicyDeniedError(
         `Symlink escape blocked: '${requestedSubpath}' resolves outside tenant root`,
@@ -122,7 +144,6 @@ export class MountGuard {
       );
     }
 
-    // Server-side readOnly=true can NEVER be downgraded to readOnly=false by a client request
     const effectiveReadOnly = this.readOnly ? true : opts.readOnly === true;
 
     return {

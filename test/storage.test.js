@@ -50,9 +50,17 @@ describe("Storage: MountGuard (Host S3 FUSE CSI protection)", () => {
         PolicyDeniedError
       );
 
-      // Read-only server can NEVER be escalated to read-write by caller
-      const roNoEscalation = await guard.resolveTenantPath("tenant-a", "datasets", { readOnly: false });
-      assert.equal(roNoEscalation.readOnly, true);
+      // Read-only server explicitly rejects readOnly: false with 403 PolicyDeniedError
+      await assert.rejects(
+        () => guard.resolveTenantPath("tenant-a", "datasets", { readOnly: false }),
+        (err) => err instanceof PolicyDeniedError && err.statusCode === 403 && /--s3-fuse-rw/.test(err.message)
+      );
+
+      // Missing subpath on non-autoCreate server returns clear 404 MOUNT_PATH_NOT_FOUND
+      await assert.rejects(
+        () => guard.resolveTenantPath("tenant-a", "does-not-exist"),
+        (err) => err.code === "MOUNT_PATH_NOT_FOUND" && err.statusCode === 404
+      );
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }
