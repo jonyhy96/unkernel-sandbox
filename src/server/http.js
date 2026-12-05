@@ -130,6 +130,7 @@ function sendJson(res, statusCode, payload) {
  * - POST   /v1/sandboxes/:id/pause
  * - POST   /v1/sandboxes/:id/resume
  * - POST   /v1/sandboxes/:id/commands             (JSON or SSE via Accept: text/event-stream)
+ * - GET    /v1/sandboxes/:id/logs                 (Entrypoint stdout/stderr logs; JSON or SSE via ?follow=true)
  * - GET    /v1/sandboxes/:id/pty                  (WebSocket Upgrade: full-duplex Linux PTY)
  * - POST   /v1/sandboxes/:id/files/write
  * - GET    /v1/sandboxes/:id/files/read?path=...
@@ -308,6 +309,43 @@ export function createSandboxServer({
         }
         if (rest === "resume" && method === "POST") {
           return sendJson(res, 200, await manager.resume(id));
+        }
+        if (rest === "logs" && method === "GET") {
+          const tailRaw = parsedUrl.searchParams.get("tail");
+          const tail = tailRaw ? Number.parseInt(tailRaw, 10) : undefined;
+          const follow =
+            parsedUrl.searchParams.get("follow") === "true" ||
+            parsedUrl.searchParams.get("follow") === "1" ||
+            (req.headers.accept || "").includes("text/event-stream");
+
+          const snapshot = manager.getLogs(id, { tail });
+          if (!follow) {
+            return sendJson(res, 200, snapshot);
+          }
+
+          res.writeHead(200, {
+            "content-type": "text/event-stream; charset=utf-8",
+            "cache-control": "no-cache, no-transform",
+            connection: "keep-alive",
+            "x-accel-buffering": "no",
+          });
+          const sendEntry = (entry) => {
+            if (res.writableEnded || res.destroyed) return;
+            res.write(`event: ${entry.stream}\ndata: ${JSON.stringify(entry)}\n\n`);
+          };
+          for (const entry of snapshot.entries) {
+            sendEntry(entry);
+          }
+          const unsub = manager.subscribeLogs(id, sendEntry);
+          const hb = setInterval(() => {
+            if (!res.writableEnded && !res.destroyed) res.write(": ping\n\n");
+          }, SSE_HEARTBEAT_MS);
+          if (typeof hb.unref === "function") hb.unref();
+          res.on("close", () => {
+            unsub();
+            clearInterval(hb);
+          });
+          return;
         }
         if (rest === "commands" && method === "POST") {
           const body = await readJsonBody(req);

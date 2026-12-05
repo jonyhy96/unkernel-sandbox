@@ -117,9 +117,34 @@ export interface SandboxCreateSpec {
   snapshotId?: string;
   mounts?: Record<string, string | object>;
   internet?: boolean;
+  entrypoint?: string | string[] | null;
+  cmd?: string | string[];
+  args?: string | string[];
+  runEntrypoint?: boolean;
+  env?: Record<string, string>;
+  cwd?: string;
+  user?: string | number;
   network?: string | SandboxNetworkSpec;
   egressPolicy?: { allowlist?: string[]; denylist?: string[] };
   metadata?: Record<string, unknown>;
+}
+
+export interface EntrypointStatus {
+  argv: string[];
+  pid: number | null;
+  status: "running" | "exited";
+  exitCode: number | null;
+  signal: string | null;
+  startedAt: string;
+  exitedAt: string | null;
+}
+
+export interface SandboxLogsResult {
+  sandboxId: string;
+  entrypoint: EntrypointStatus | null;
+  stdout: string;
+  stderr: string;
+  entries: Array<{ stream: "stdout" | "stderr"; text: string; timestamp: number }>;
 }
 
 export interface SandboxInfo {
@@ -135,6 +160,7 @@ export interface SandboxInfo {
   mounts: string[];
   internet: boolean;
   network: SandboxNetworkInfo | null;
+  entrypoint: EntrypointStatus | null;
   snapshotId: string | null;
   metadata: Record<string, unknown>;
   createdAt: string;
@@ -261,6 +287,8 @@ export class SandboxManager {
   readFile(sandboxId: string, filePath: string): Promise<string>;
   listFiles(sandboxId: string, dirPath?: string): Promise<FileEntry[]>;
   previewFetch(sandboxId: string, port: number, reqPath?: string, init?: RequestInit): Promise<Response>;
+  getLogs(sandboxId: string, opts?: { tail?: number }): SandboxLogsResult;
+  subscribeLogs(sandboxId: string, onEntry: (entry: { stream: "stdout" | "stderr"; text: string; timestamp: number }) => void): () => void;
   pause(sandboxId: string): Promise<SandboxInfo>;
   resume(sandboxId: string): Promise<SandboxInfo>;
   kill(sandboxId: string): Promise<{ id: string; status: "stopped" }>;
@@ -424,6 +452,7 @@ export class Sandbox {
   pause(): Promise<SandboxInfo>;
   resume(): Promise<SandboxInfo>;
   kill(): Promise<{ id: string; status: "stopped" }>;
+  logs(opts?: { tail?: number }): Promise<SandboxLogsResult>;
   ptyUrl(opts?: PtyOptions): string;
   connectPty(opts?: PtyOptions & { WebSocketImpl?: typeof WebSocket }): PtyClient;
   previewFetch(port: number, reqPath?: string): Promise<Response>;

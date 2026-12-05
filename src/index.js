@@ -15,7 +15,7 @@ export {
   parseWwwAuthenticate,
   selectArm64Manifest,
 } from "./core/oci.js";
-export { SandboxManager } from "./core/manager.js";
+export { resolveEntrypointArgv, SandboxManager } from "./core/manager.js";
 export { assertSafeUrl, isPrivateOrBlockedIp } from "./security/ssrf.js";
 export { CredentialVault } from "./security/vault.js";
 export { EgressBroker } from "./security/egress.js";

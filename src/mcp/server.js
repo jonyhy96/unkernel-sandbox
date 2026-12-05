@@ -27,6 +27,21 @@ export const MCP_TOOLS = [
           type: "boolean",
           description: "Enable SSRF-guarded guest internet access via eth0 (default: true).",
         },
+        entrypoint: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Optional startup command overriding OCI image ENTRYPOINT (K8s command / OpenSandbox entrypoint semantics). Defaults to the OCI image's ENTRYPOINT + CMD.",
+        },
+        cmd: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional startup arguments overriding OCI image CMD.",
+        },
+        env: {
+          type: "object",
+          description: "Optional environment variables merged with OCI image Config.Env.",
+        },
         mounts: {
           type: "object",
           description:

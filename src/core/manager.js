@@ -10,6 +10,40 @@ import { normalizeNetworkSpec, SandboxMesh } from "../security/mesh.js";
 import { composeNetBackends } from "../security/net-policy.js";
 import { MOUNT_GUARD_APPROVED } from "../storage/mount-guard.js";
 
+const MAX_LOG_BYTES = 256 * 1024;
+
+function normalizeArgv(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (Array.isArray(raw)) return raw.map((s) => String(s)).filter((s) => s.length > 0);
+  if (typeof raw === "string" && raw.trim()) return ["sh", "-c", raw];
+  return [];
+}
+
+/**
+ * Resolve final process argv following standard OCI / Docker / Kubernetes semantics:
+ * - `spec.runEntrypoint === false` or `spec.entrypoint === null` disables auto-start.
+ * - Explicit `spec.entrypoint` overrides image Entrypoint (and clears image Cmd unless `spec.cmd`/`spec.args` is given).
+ * - Explicit `spec.cmd` / `spec.args` overrides image Cmd while preserving image Entrypoint.
+ * - Otherwise uses `[...imageEntrypoint, ...imageCmd]`.
+ */
+export function resolveEntrypointArgv(spec = {}, vm = null) {
+  if (spec.runEntrypoint === false || spec.entrypoint === null) {
+    return [];
+  }
+  const userEp = normalizeArgv(spec.entrypoint);
+  const userCmd = normalizeArgv(spec.cmd !== undefined ? spec.cmd : spec.args);
+  const imgEp = Array.isArray(vm?.ociEntrypoint) ? vm.ociEntrypoint : [];
+  const imgCmd = Array.isArray(vm?.ociCmd) ? vm.ociCmd : [];
+
+  if (userEp !== null) {
+    return [...userEp, ...(userCmd || [])];
+  }
+  if (userCmd !== null) {
+    return [...imgEp, ...userCmd];
+  }
+  return [...imgEp, ...imgCmd];
+}
+
 /**
  * Manages the full lifecycle of unkernel-based sandboxes:
  * create / exec / files / pause (snapshot) / resume / preview (vsock) / kill / TTL reaper.
@@ -225,6 +259,7 @@ export class SandboxManager {
       mounts: Object.keys(resolvedMounts),
       internet,
       network: meshAllocation ? meshAllocation.peer : null,
+      entrypoint: null,
       egressPolicy: spec.egressPolicy || null,
       metadata: spec.metadata || {},
       createdAt: new Date(now).toISOString(),
@@ -236,10 +271,136 @@ export class SandboxManager {
       _meshNetBackend: meshAllocation ? meshAllocation.netBackend : null,
       _netBackend: netBackend,
       _activePtys: new Set(),
+      _entrypointProc: null,
+      _logs: [],
+      _logBytes: 0,
+      _logListeners: new Set(),
     };
 
     this._sandboxes.set(id, record);
+
+    // Auto-launch OCI ENTRYPOINT/CMD or caller-supplied entrypoint/cmd (K8s / OpenSandbox semantics)
+    const entryArgv = resolveEntrypointArgv(spec, vm);
+    if (entryArgv.length > 0 && typeof vm.spawnStream === "function") {
+      await this._startEntrypoint(record, entryArgv, {
+        cwd: spec.cwd,
+        user: spec.user,
+        env: spec.env,
+      });
+    }
+
     return this._publicView(record);
+  }
+
+  _appendLog(rec, stream, text) {
+    if (!text) return;
+    const entry = { stream, text, timestamp: Date.now() };
+    rec._logs.push(entry);
+    rec._logBytes += Buffer.byteLength(text, "utf8");
+    while (rec._logBytes > MAX_LOG_BYTES && rec._logs.length > 1) {
+      const removed = rec._logs.shift();
+      rec._logBytes -= Buffer.byteLength(removed.text, "utf8");
+    }
+    for (const listener of rec._logListeners) {
+      try {
+        listener(entry);
+      } catch {
+        // ignore listener error
+      }
+    }
+  }
+
+  async _startEntrypoint(rec, argv, opts = {}) {
+    const proc = await rec._vm.spawnStream(argv[0], argv.slice(1), {
+      ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      ...(opts.user !== undefined ? { user: opts.user } : {}),
+      ...(opts.env ? { env: opts.env } : {}),
+    });
+    rec._entrypointProc = proc;
+    rec.entrypoint = {
+      argv,
+      pid: proc.pid ?? null,
+      status: "running",
+      exitCode: null,
+      signal: null,
+      startedAt: new Date().toISOString(),
+      exitedAt: null,
+    };
+
+    const pump = async (readable, streamName) => {
+      if (!readable) return;
+      const reader = readable.getReader();
+      const decoder = new TextDecoder();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.length > 0) {
+            const chunk = decoder.decode(value, { stream: true });
+            if (chunk) this._appendLog(rec, streamName, chunk);
+          }
+        }
+        const tail = decoder.decode();
+        if (tail) this._appendLog(rec, streamName, tail);
+      } catch {
+        // Closed on kill/pause
+      } finally {
+        try {
+          reader.releaseLock();
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    // Drain stdout and stderr concurrently to avoid unkernel vsock pull-stream backpressure deadlock
+    Promise.all([pump(proc.stdout, "stdout"), pump(proc.stderr, "stderr"), proc.ended])
+      .then(([, , endInfo]) => {
+        const endKind = endInfo?.type || endInfo?.kind || "exit";
+        if (rec.entrypoint) {
+          rec.entrypoint.status = "exited";
+          rec.entrypoint.exitCode = endKind === "exit" ? (endInfo?.code ?? 0) : null;
+          rec.entrypoint.signal = endKind === "signal" ? (endInfo?.signal ?? null) : null;
+          rec.entrypoint.exitedAt = new Date().toISOString();
+        }
+        if (rec._entrypointProc === proc) {
+          rec._entrypointProc = null;
+        }
+      })
+      .catch(() => {
+        if (rec.entrypoint && rec.entrypoint.status === "running") {
+          rec.entrypoint.status = "exited";
+          rec.entrypoint.exitedAt = new Date().toISOString();
+        }
+        if (rec._entrypointProc === proc) {
+          rec._entrypointProc = null;
+        }
+      });
+  }
+
+  getLogs(sandboxId, opts = {}) {
+    const rec = this._require(sandboxId);
+    const tail = typeof opts.tail === "number" && opts.tail > 0 ? opts.tail : null;
+    const entries = tail ? rec._logs.slice(-tail) : [...rec._logs];
+    let stdout = "";
+    let stderr = "";
+    for (const e of entries) {
+      if (e.stream === "stderr") stderr += e.text;
+      else stdout += e.text;
+    }
+    return {
+      sandboxId: rec.id,
+      entrypoint: rec.entrypoint,
+      stdout,
+      stderr,
+      entries,
+    };
+  }
+
+  subscribeLogs(sandboxId, onEntry) {
+    const rec = this._require(sandboxId);
+    rec._logListeners.add(onEntry);
+    return () => rec._logListeners.delete(onEntry);
   }
 
   async _buildNetBackend({ sandboxId, internet, egressPolicy, meshBackend }) {
@@ -289,6 +450,7 @@ export class SandboxManager {
       mounts: rec.mounts,
       internet: rec.internet,
       network: rec.network,
+      entrypoint: rec.entrypoint,
       snapshotId: rec.snapshotId,
       metadata: rec.metadata,
       createdAt: rec.createdAt,
@@ -389,6 +551,10 @@ export class SandboxManager {
   async pause(sandboxId) {
     const rec = this._require(sandboxId, ["running"]);
     this.mesh.detachVm(sandboxId);
+    if (rec._entrypointProc) {
+      await rec._entrypointProc.close().catch(() => {});
+      rec._entrypointProc = null;
+    }
     if (rec._activePtys) {
       for (const pty of Array.from(rec._activePtys)) {
         if (!pty.sessionId) {
@@ -464,6 +630,16 @@ export class SandboxManager {
   async kill(sandboxId) {
     const rec = this._require(sandboxId);
     this.mesh.releasePeer(sandboxId);
+    if (rec._entrypointProc) {
+      try {
+        rec._entrypointProc.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
+      await rec._entrypointProc.close().catch(() => {});
+      rec._entrypointProc = null;
+    }
+    rec._logListeners?.clear();
     if (rec._activePtys) {
       for (const pty of Array.from(rec._activePtys)) {
         await pty.close().catch(() => {});

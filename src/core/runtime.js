@@ -243,6 +243,8 @@ export class UnkernelBackend {
             env: ociMeta.env || {},
             cwd: ociMeta.workingDir || undefined,
             user: ociMeta.user || undefined,
+            entrypoint: Array.isArray(ociMeta.entrypoint) ? ociMeta.entrypoint : [],
+            cmd: Array.isArray(ociMeta.cmd) ? ociMeta.cmd : [],
           }
         : null,
     });
@@ -263,6 +265,8 @@ class UnkernelVMHandle {
       ociDefaults?.env && Object.keys(ociDefaults.env).length > 0 ? ociDefaults.env : null;
     this._defaultCwd = ociDefaults?.cwd || undefined;
     this._defaultUser = ociDefaults?.user || undefined;
+    this.ociEntrypoint = ociDefaults?.entrypoint || [];
+    this.ociCmd = ociDefaults?.cmd || [];
     this.closed = false;
   }
 

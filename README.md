@@ -42,7 +42,7 @@
 | **MCP Server & Web Playground** | ⚠️ External integration | ✅ **Built-in `usbx mcp` (stdio) + `POST /mcp` + local-hosted `xterm.js` Playground** | Drop-in ready for Claude Code / Cursor / Codex |
 | **Multi-Node K8s Orchestration & Gateway** | ✅ Native CRDs + Controller + standalone Ingress Gateway | ⚠️ Single-worker in-memory state (multi-replica uses Sidecar or StatefulSet + Router) | OpenSandbox has a much more mature cluster control plane |
 | **Binary File Streaming (`upload`/`download`)** | ✅ Native streaming HTTP | ⚠️ JSON/UTF-8 file endpoints | OpenSandbox is faster for large binary artifacts |
-| **OCI Image Support** | ✅ Any Docker/OCI image (`x86_64`/`arm64`) | ✅ **Direct OCI Registry v2 pull (`linux/arm64`)** — e.g. `python:3.12-alpine`, `ghcr.io/...`, zero Docker Daemon, auto-packed & cached as `erofs`/`ext4` | Supports multi-arch & ARM64 OCI registries without root/privileged mode (`x86_64`-only images rejected cleanly) |
+| **OCI Image Support** | ✅ Any Docker/OCI image (`x86_64`/`arm64`) | ✅ **Direct OCI Registry v2 pull (`linux/arm64`)** + auto-run `ENTRYPOINT`/`CMD` + `/logs` (`?follow=true`) — zero Docker Daemon, parallel layer fetch & ZSTD EROFS digest cache | Supports multi-arch & ARM64 OCI registries without root/privileged mode (`x86_64`-only images rejected cleanly) |
 | **Native `x86_64`, Heavy Compiles, Chrome, GPU** | ✅ **Full native support** (Playwright, VNC, VS Code, CUDA) | ❌ `aarch64`/`riscv64` software emulation (`kwemu`) | Complementary workloads — use KVM/containers for heavy compute & GUI |
 
 ### Same-Cluster Kubernetes Benchmark (`kind` K8s v1.37)
@@ -217,6 +217,7 @@ node ./bin/unkernel-sandbox.js shell <sandbox-id> --url http://127.0.0.1:8080
 | `/v1/sandboxes/:id/pause` | `POST` | Snapshot memory/CPU state (to disk when `--snapshot-dir` is set) and release VM memory |
 | `/v1/sandboxes/:id/resume` | `POST` | Restore sandbox from saved snapshot |
 | `/v1/sandboxes/:id/commands` | `POST` | Run shell command (JSON, or real-time SSE `init`/`stdout`/`stderr`/`exit` when `Accept: text/event-stream`) |
+| `/v1/sandboxes/:id/logs` | `GET` | Fetch entrypoint `stdout`/`stderr` logs (JSON, or live SSE stream via `?follow=true`) |
 | `/v1/sandboxes/:id/pty` | `GET` (`WS`) | Full-duplex WebSocket PTY (`/dev/pts`) with binary I/O, JSON `resize` (`SIGWINCH`), `signal`, `detachable`/`sessionId` |
 | `/v1/sandboxes/:id/files/write` | `POST` | Write file inside sandbox |
 | `/v1/sandboxes/:id/files/read` | `GET` | Read file (`?path=...`) |

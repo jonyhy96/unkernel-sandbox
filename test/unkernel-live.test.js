@@ -352,8 +352,45 @@ describe("Live: Real pithings/unkernel Linux 7.x Wasm VM", { skip: !liveEnabled 
 
       await manager.kill(sbx.id);
 
-      // Second boot uses the cached kwroot image on disk
-      const sbx2 = await manager.create({ image: "alpine:3.20", memoryMiB: 128, internet: false });
+      // Second boot uses the cached kwroot image on disk AND auto-starts an HTTP service entrypoint
+      const sbx2 = await manager.create({
+        image: "alpine:3.20",
+        memoryMiB: 128,
+        internet: false,
+        entrypoint: [
+          "sh",
+          "-c",
+          'echo svc-ready; while true; do nc -l -p 8088 -e sh -c \'printf "HTTP/1.0 200 OK\\r\\nContent-Type: text/plain\\r\\n\\r\\n"; cat /etc/alpine-release\'; done',
+        ],
+      });
+      assert.equal(sbx2.entrypoint?.status, "running");
+
+      // Wait briefly for httpd to print log & bind port 8088
+      const deadline = Date.now() + 4000;
+      let logs = manager.getLogs(sbx2.id);
+      while (!logs.stdout.includes("svc-ready") && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 40));
+        logs = manager.getLogs(sbx2.id);
+      }
+      assert.match(logs.stdout, /svc-ready/);
+
+      // Fetch from the auto-started entrypoint HTTP server over AF_VSOCK preview tunnel
+      let previewText = "";
+      for (let attempt = 0; attempt < 15; attempt++) {
+        try {
+          const resp = await manager.previewFetch(sbx2.id, 8088, "/alpine-release");
+          if (resp.status === 200) {
+            previewText = await resp.text();
+            break;
+          }
+        } catch {
+          // httpd still binding
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.match(previewText, /^3\.20\./, `Expected httpd preview to serve /etc/alpine-release, got '${previewText}'`);
+
+      // Concurrent exec still works seamlessly alongside the running entrypoint service
       const check2 = await manager.exec(sbx2.id, "cat /etc/alpine-release");
       assert.equal(check2.exitCode, 0);
       assert.match(check2.stdout, /^3\.20\./);

@@ -6,11 +6,16 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
+  createSandboxServer,
   isOciImageReference,
+  MockBackend,
   OciImageResolver,
   parseOciEnv,
   parseOciReference,
   parseWwwAuthenticate,
+  resolveEntrypointArgv,
+  Sandbox,
+  SandboxManager,
   selectArm64Manifest,
 } from "../src/index.js";
 
@@ -160,6 +165,8 @@ describe("Core: OCI Image Reference Parsing & Registry v2 Resolver", () => {
                 Env: ["PATH=/usr/local/bin:/bin", "APP_ENV=prod"],
                 WorkingDir: "/app",
                 User: "1000",
+                Entrypoint: ["/usr/bin/env", "python3"],
+                Cmd: ["-m", "http.server", "8000"],
               },
             }),
             { status: 200 }
@@ -185,6 +192,8 @@ describe("Core: OCI Image Reference Parsing & Registry v2 Resolver", () => {
       assert.equal(first.workingDir, "/app");
       assert.equal(first.user, "1000");
       assert.equal(first.env.APP_ENV, "prod");
+      assert.deepEqual(first.entrypoint, ["/usr/bin/env", "python3"]);
+      assert.deepEqual(first.cmd, ["-m", "http.server", "8000"]);
       const st = await fs.stat(first.diskPath);
       assert.ok(st.size > 0);
 
@@ -204,6 +213,43 @@ describe("Core: OCI Image Reference Parsing & Registry v2 Resolver", () => {
       assert.ok(fetchCalls - callsBeforeCold <= 3, "Expected disk cache hit to skip arm64 manifest & layer blobs");
     } finally {
       await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("follows K8s/OCI ENTRYPOINT + CMD override rules and streams entrypoint logs via GET /logs", async () => {
+    const vmStub = { ociEntrypoint: ["python3"], ociCmd: ["app.py", "--port", "8000"] };
+    assert.deepEqual(resolveEntrypointArgv({}, vmStub), ["python3", "app.py", "--port", "8000"]);
+    assert.deepEqual(resolveEntrypointArgv({ cmd: ["worker.py"] }, vmStub), ["python3", "worker.py"]);
+    assert.deepEqual(resolveEntrypointArgv({ entrypoint: ["node", "index.js"] }, vmStub), [
+      "node",
+      "index.js",
+    ]);
+    assert.deepEqual(
+      resolveEntrypointArgv({ entrypoint: ["node"], cmd: ["server.js"] }, vmStub),
+      ["node", "server.js"]
+    );
+    assert.deepEqual(resolveEntrypointArgv({ runEntrypoint: false }, vmStub), []);
+    assert.deepEqual(resolveEntrypointArgv({ entrypoint: null }, vmStub), []);
+
+    const manager = new SandboxManager({ backend: new MockBackend() });
+    const server = createSandboxServer({ manager });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const { port } = server.address();
+    try {
+      const sbx = await Sandbox.create({
+        baseUrl: `http://127.0.0.1:${port}`,
+        image: "alpine",
+        entrypoint: ["echo", "oci-service-started"],
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      const logRes = await sbx.logs();
+      assert.match(logRes.stdout, /oci-service-started/);
+      assert.deepEqual(logRes.entrypoint.argv, ["echo", "oci-service-started"]);
+      await sbx.kill();
+    } finally {
+      await manager.close();
+      if (typeof server.closeAllConnections === "function") server.closeAllConnections();
+      await new Promise((r) => server.close(r));
     }
   });
 });

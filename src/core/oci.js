@@ -478,7 +478,14 @@ export class OciImageResolver {
     }
 
     // 4. Fetch OCI config blob & validate architecture
-    let ociConfig = { env: {}, workingDir: null, user: null, architecture: "arm64" };
+    let ociConfig = {
+      env: {},
+      workingDir: null,
+      user: null,
+      entrypoint: [],
+      cmd: [],
+      architecture: "arm64",
+    };
     if (manifest.config?.digest) {
       const cfgUrl = `${origin}/v2/${parsed.repository}/blobs/${manifest.config.digest}`;
       const { res: cfgRes } = await this._registryFetch(cfgUrl, { auth, bearerToken: token });
@@ -497,46 +504,54 @@ export class OciImageResolver {
           env: parseOciEnv(cfgJson.config?.Env),
           workingDir: cfgJson.config?.WorkingDir || null,
           user: cfgJson.config?.User || null,
+          entrypoint: Array.isArray(cfgJson.config?.Entrypoint) ? cfgJson.config.Entrypoint : [],
+          cmd: Array.isArray(cfgJson.config?.Cmd) ? cfgJson.config.Cmd : [],
         };
       }
     }
 
-    // 5. Download & extract layers with OCI whiteout handling
+    // 5. Download all layers concurrently, then extract sequentially in strict OCI layer order
     const workDir = await fs.mkdtemp(path.join(this.cacheDir, `.build-${digestKey.slice(0, 16)}-`));
     const rootfsDir = path.join(workDir, "rootfs");
     await fs.mkdir(rootfsDir, { recursive: true });
 
     try {
       let totalDownloadBytes = 0;
-      for (let i = 0; i < manifest.layers.length; i++) {
-        const layer = manifest.layers[i];
-        const mediaType = String(layer.mediaType || "");
-        const blobUrl = `${origin}/v2/${parsed.repository}/blobs/${layer.digest}`;
-        const { res: blobRes } = await this._registryFetch(blobUrl, { auth, bearerToken: token });
-        if (!blobRes.ok) {
-          throw new SandboxError(
-            `Failed to download OCI layer ${i + 1}/${manifest.layers.length} (${layer.digest}, HTTP ${blobRes.status})`,
-            "OCI_LAYER_ERROR",
-            502
+      const downloadedLayers = await Promise.all(
+        manifest.layers.map(async (layer, i) => {
+          const mediaType = String(layer.mediaType || "");
+          const blobUrl = `${origin}/v2/${parsed.repository}/blobs/${layer.digest}`;
+          const { res: blobRes } = await this._registryFetch(blobUrl, { auth, bearerToken: token });
+          if (!blobRes.ok) {
+            throw new SandboxError(
+              `Failed to download OCI layer ${i + 1}/${manifest.layers.length} (${layer.digest}, HTTP ${blobRes.status})`,
+              "OCI_LAYER_ERROR",
+              502
+            );
+          }
+          const buf = Buffer.from(await blobRes.arrayBuffer());
+          totalDownloadBytes += buf.byteLength;
+          if (totalDownloadBytes > this.maxImageBytes) {
+            throw new SandboxError(
+              `OCI image '${parsed.canonical}' exceeds max size limit (${this.maxImageBytes} bytes)`,
+              "OCI_IMAGE_TOO_LARGE",
+              413
+            );
+          }
+          const isZstd = mediaType.includes("zstd");
+          const isGzip =
+            mediaType.includes("gzip") ||
+            (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b);
+          const layerFile = path.join(
+            workDir,
+            `layer-${i}${isZstd ? ".tar.zst" : isGzip ? ".tar.gz" : ".tar"}`
           );
-        }
-        const buf = Buffer.from(await blobRes.arrayBuffer());
-        totalDownloadBytes += buf.byteLength;
-        if (totalDownloadBytes > this.maxImageBytes) {
-          throw new SandboxError(
-            `OCI image '${parsed.canonical}' exceeds max size limit (${this.maxImageBytes} bytes)`,
-            "OCI_IMAGE_TOO_LARGE",
-            413
-          );
-        }
+          await fs.writeFile(layerFile, buf);
+          return { layerFile, isZstd, isGzip };
+        })
+      );
 
-        const isZstd = mediaType.includes("zstd");
-        const isGzip =
-          mediaType.includes("gzip") ||
-          (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b);
-        const layerFile = path.join(workDir, `layer-${i}${isZstd ? ".tar.zst" : isGzip ? ".tar.gz" : ".tar"}`);
-        await fs.writeFile(layerFile, buf);
-
+      for (const { layerFile, isZstd, isGzip } of downloadedLayers) {
         const tarFlags = isZstd ? ["--zstd"] : isGzip ? ["-z"] : [];
         // List entries first to process OCI whiteouts cleanly
         const { stdout: listOut } = await execFileAsync("tar", [...tarFlags, "-tf", layerFile], {
@@ -579,6 +594,8 @@ export class OciImageResolver {
         env: ociConfig.env,
         workingDir: ociConfig.workingDir,
         user: ociConfig.user,
+        entrypoint: ociConfig.entrypoint,
+        cmd: ociConfig.cmd,
         architecture: ociConfig.architecture,
         cachedAt: new Date().toISOString(),
       };
@@ -628,8 +645,9 @@ export class OciImageResolver {
     if (mkfsErofs) {
       const tmpOut = path.join(workDir, `${digestKey}.erofs`);
       const finalOut = path.join(this.cacheDir, `${digestKey}.erofs`);
-      // unkernel's Linux 7.x kernel supports zstd-compressed and uncompressed EROFS (not lz4hc)
-      await execFileAsync(mkfsErofs, ["-L", "kwroot", "--all-root", "-zzstd", tmpOut, rootfsDir], {
+      // unkernel's Linux 7.x kernel supports zstd-compressed and uncompressed EROFS (not lz4hc);
+      // level=1 gives near-instant first-pull packing while keeping compact image sizes
+      await execFileAsync(mkfsErofs, ["-L", "kwroot", "--all-root", "-zzstd,level=1", tmpOut, rootfsDir], {
         maxBuffer: 16 * 1024 * 1024,
       });
       await fs.rename(tmpOut, finalOut);

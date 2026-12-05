@@ -127,6 +127,11 @@ export class Sandbox {
     return this._request("DELETE", `/v1/sandboxes/${encodeURIComponent(this.id)}`);
   }
 
+  async logs(opts = {}) {
+    const qs = opts.tail ? `?tail=${encodeURIComponent(String(opts.tail))}` : "";
+    return this._request("GET", `/v1/sandboxes/${encodeURIComponent(this.id)}/logs${qs}`);
+  }
+
   async _streamCommand(command, opts = {}) {
     const {
       args,
