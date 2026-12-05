@@ -59,7 +59,7 @@ echo "[3/4] Packing rootfs into $OUTPUT_FILE (LABEL=kwroot) ..."
 case "$OUTPUT_FILE" in
   *.erofs)
     command -v mkfs.erofs >/dev/null 2>&1 || { echo "Error: mkfs.erofs not found (install erofs-utils)"; exit 1; }
-    mkfs.erofs -L kwroot -zlz4hc "$OUTPUT_FILE" "$WORKDIR/rootfs"
+    mkfs.erofs -L kwroot --all-root -zzstd "$OUTPUT_FILE" "$WORKDIR/rootfs"
     ;;
   *.ext4)
     command -v mkfs.ext4 >/dev/null 2>&1 || { echo "Error: mkfs.ext4 not found (install e2fsprogs)"; exit 1; }

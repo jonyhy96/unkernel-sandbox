@@ -628,7 +628,8 @@ export class OciImageResolver {
     if (mkfsErofs) {
       const tmpOut = path.join(workDir, `${digestKey}.erofs`);
       const finalOut = path.join(this.cacheDir, `${digestKey}.erofs`);
-      await execFileAsync(mkfsErofs, ["-L", "kwroot", "-zlz4hc", tmpOut, rootfsDir], {
+      // unkernel's Linux 7.x kernel supports zstd-compressed and uncompressed EROFS (not lz4hc)
+      await execFileAsync(mkfsErofs, ["-L", "kwroot", "--all-root", "-zzstd", tmpOut, rootfsDir], {
         maxBuffer: 16 * 1024 * 1024,
       });
       await fs.rename(tmpOut, finalOut);
