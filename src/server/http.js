@@ -1,9 +1,43 @@
 import { timingSafeEqual } from "node:crypto";
+import fs from "node:fs";
 import http from "node:http";
+import { createRequire } from "node:module";
 import { PolicyDeniedError, SandboxError } from "../core/errors.js";
 import { McpServer } from "../mcp/server.js";
 import { renderPlaygroundHtml } from "./playground.js";
 import { acceptWebSocketUpgrade, rejectUpgrade } from "./ws.js";
+
+const require = createRequire(import.meta.url);
+const XTERM_ASSET_SPECS = {
+  "/assets/xterm/xterm.js": {
+    specifier: "@xterm/xterm/lib/xterm.js",
+    contentType: "application/javascript; charset=utf-8",
+  },
+  "/assets/xterm/xterm.css": {
+    specifier: "@xterm/xterm/css/xterm.css",
+    contentType: "text/css; charset=utf-8",
+  },
+  "/assets/xterm/addon-fit.js": {
+    specifier: "@xterm/addon-fit/lib/addon-fit.js",
+    contentType: "application/javascript; charset=utf-8",
+  },
+};
+
+const xtermAssetCache = new Map();
+function getXtermAsset(pathname) {
+  if (!Object.prototype.hasOwnProperty.call(XTERM_ASSET_SPECS, pathname)) return null;
+  if (xtermAssetCache.has(pathname)) return xtermAssetCache.get(pathname);
+  const spec = XTERM_ASSET_SPECS[pathname];
+  try {
+    const filePath = require.resolve(spec.specifier);
+    const body = fs.readFileSync(filePath);
+    const asset = { body, contentType: spec.contentType };
+    xtermAssetCache.set(pathname, asset);
+    return asset;
+  } catch {
+    return null;
+  }
+}
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_PREVIEW_BYTES = 10 * 1024 * 1024;
@@ -128,6 +162,22 @@ export function createSandboxServer({
           "content-length": Buffer.byteLength(html),
         });
         res.end(html);
+        return;
+      }
+
+      if (method === "GET" && pathname.startsWith("/assets/xterm/")) {
+        const asset = getXtermAsset(pathname);
+        if (!asset) {
+          return sendJson(res, 404, {
+            error: { code: "ASSET_NOT_FOUND", message: `Asset ${pathname} not found` },
+          });
+        }
+        res.writeHead(200, {
+          "content-type": asset.contentType,
+          "content-length": asset.body.length,
+          "cache-control": "public, max-age=86400",
+        });
+        res.end(asset.body);
         return;
       }
 

@@ -27,7 +27,6 @@ export { InMemoryS3Client, S3VirtualFs } from "./storage/s3-vfs.js";
 export { AgentRuntime } from "./agent/runtime.js";
 export { createSandboxServer } from "./server/http.js";
 export { renderPlaygroundHtml } from "./server/playground.js";
-export { VT100Emulator } from "./server/vt100.js";
 export { acceptWebSocketUpgrade, rejectUpgrade, WebSocketConnection } from "./server/ws.js";
 export { createRemoteManagerAdapter, MCP_TOOLS, McpServer } from "./mcp/server.js";
 export { Sandbox } from "./sdk/client.js";

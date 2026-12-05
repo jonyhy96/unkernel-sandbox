@@ -1,11 +1,5 @@
-import fs from "node:fs";
-
-const VT100_SOURCE = fs
-  .readFileSync(new URL("./vt100.js", import.meta.url), "utf8")
-  .replace(/^export\s+class\s+/m, "class ");
-
 /**
- * Zero-dependency, self-contained HTML5 Web Playground for unkernel-sandbox.
+ * Self-contained HTML5 Web Playground for unkernel-sandbox (powered by local-hosted @xterm/xterm).
  * Served at GET / and GET /playground.
  */
 export function renderPlaygroundHtml() {
@@ -15,6 +9,7 @@ export function renderPlaygroundHtml() {
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>unkernel-sandbox — Web Playground</title>
+  <link rel="stylesheet" href="/assets/xterm/xterm.css" />
   <style>
     :root {
       --bg: #090d16;
@@ -410,31 +405,24 @@ export function renderPlaygroundHtml() {
 
     .pty-screen {
       flex: 1 1 auto;
-      min-height: 240px;
-      overflow-y: auto;
-      overflow-x: auto;
+      min-height: 260px;
+      overflow: hidden;
       background: #05080f;
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 12px 14px;
-      font-family: var(--mono);
-      font-size: 12.5px;
-      line-height: 1.42;
-      white-space: pre;
-      outline: none;
-      cursor: text;
+      padding: 8px 10px;
+      position: relative;
     }
-    .pty-screen:focus {
+    .pty-screen:focus-within {
       border-color: var(--accent);
       box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.18);
     }
-    .pty-row {
-      min-height: 1.42em;
+    .pty-screen .xterm {
+      height: 100%;
+      width: 100%;
     }
-    .pty-cursor-cell {
-      background: var(--accent) !important;
-      color: #05080f !important;
-      border-radius: 2px;
+    .pty-screen .xterm-viewport {
+      overflow-y: auto !important;
     }
     .hidden { display: none !important; }
 
@@ -662,8 +650,9 @@ export function renderPlaygroundHtml() {
             <button id="ptyCtrlCBtn" type="button" class="sm" disabled title="Send SIGINT (Ctrl+C)">Ctrl+C</button>
             <button id="ptyCtrlDBtn" type="button" class="sm" disabled title="Send EOF (Ctrl+D)">Ctrl+D</button>
             <select id="ptySizeSelect" style="padding: 4px 8px; font-size: 12px; font-family: var(--mono)">
+              <option value="auto" selected>Auto (Fit)</option>
               <option value="80x24">80×24</option>
-              <option value="100x30" selected>100×30</option>
+              <option value="100x30">100×30</option>
               <option value="120x36">120×36</option>
             </select>
           </div>
@@ -679,10 +668,10 @@ export function renderPlaygroundHtml() {
           <button id="runCmdBtn" type="submit" class="primary">Run (SSE)</button>
         </form>
 
-        <!-- Live WebSocket PTY View -->
-        <div id="ptyScreen" class="pty-screen hidden" tabindex="0" aria-label="Interactive PTY terminal">Click "Connect PTY" to attach an interactive Linux /dev/pts shell over WebSocket. Click inside this terminal to type directly (supports Ctrl+C, Tab, Arrow keys, Resize).</div>
+        <!-- Live WebSocket PTY View (powered by local @xterm/xterm + FitAddon) -->
+        <div id="ptyScreen" class="pty-screen hidden" aria-label="Interactive PTY terminal"></div>
         <form id="ptyInputForm" class="row hidden">
-          <input id="ptySendInput" class="grow" type="text" placeholder="Type command + Enter (or click inside terminal above for raw keystrokes)..." style="font-family: var(--mono)" autocomplete="off" />
+          <input id="ptySendInput" class="grow" type="text" placeholder="Optional quick command + Enter (or type directly inside xterm above — full VT100/UTF-8/IME supported)..." style="font-family: var(--mono)" autocomplete="off" />
           <button id="ptySendBtn" type="submit" class="primary" disabled>Send Line</button>
         </form>
       </div>
@@ -768,8 +757,9 @@ export function renderPlaygroundHtml() {
 
   <div id="toastWrap" class="toast-wrap"></div>
 
+  <script src="/assets/xterm/xterm.js"></script>
+  <script src="/assets/xterm/addon-fit.js"></script>
   <script>
-${VT100_SOURCE}
     const state = {
       selectedId: null,
       activeTab: "terminal",
@@ -785,8 +775,9 @@ ${VT100_SOURCE}
         ws: null,
         sandboxId: null,
         term: null,
-        decoder: null,
-        renderScheduled: false,
+        fitAddon: null,
+        resizeObserver: null,
+        meta: null,
       },
     };
 
@@ -1070,8 +1061,8 @@ ${VT100_SOURCE}
     $("clearTermBtn").addEventListener("click", () => {
       if (state.termMode === "pty") {
         if (state.pty.term) {
-          state.pty.term.reset();
-          schedulePtyRender();
+          state.pty.term.clear();
+          state.pty.term.focus();
         }
       } else {
         state.termBySandbox[state.selectedId || "__none__"] = [];
@@ -1091,16 +1082,145 @@ ${VT100_SOURCE}
       $("ptyStatusBadge").classList.toggle("hidden", !isPty);
       $("ptyScreen").classList.toggle("hidden", !isPty);
       $("ptyInputForm").classList.toggle("hidden", !isPty);
-      if (isPty) $("ptyScreen").focus();
+      if (isPty) {
+        ensureXterm();
+        requestAnimationFrame(() => {
+          syncPtyDimensions();
+          state.pty.term?.focus();
+        });
+      }
     }
 
     $("modeSseBtn").addEventListener("click", () => setTermMode("sse"));
     $("modePtyBtn").addEventListener("click", () => setTermMode("pty"));
 
-    // --- Live WebSocket PTY Terminal ---
-    function parsePtySize() {
-      const parts = ($("ptySizeSelect").value || "100x30").split("x");
-      return { cols: Number(parts[0]) || 100, rows: Number(parts[1]) || 30 };
+    // --- Live WebSocket PTY Terminal (powered by @xterm/xterm + @xterm/addon-fit) ---
+    function ensureXterm() {
+      if (state.pty.term) return state.pty.term;
+      if (typeof window.Terminal !== "function") {
+        $("ptyScreen").textContent = "Failed to load local /assets/xterm/xterm.js.";
+        return null;
+      }
+      const term = new window.Terminal({
+        cursorBlink: true,
+        fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
+        fontSize: 13,
+        lineHeight: 1.25,
+        scrollback: 5000,
+        convertEol: false,
+        theme: {
+          background: "#05080f",
+          foreground: "#e6eef9",
+          cursor: "#38bdf8",
+          cursorAccent: "#05080f",
+          selectionBackground: "rgba(56, 189, 248, 0.3)",
+          black: "#1e293b",
+          red: "#f87171",
+          green: "#34d399",
+          yellow: "#fbbf24",
+          blue: "#60a5fa",
+          magenta: "#c084fc",
+          cyan: "#22d3ee",
+          white: "#e2e8f0",
+          brightBlack: "#64748b",
+          brightRed: "#fca5a5",
+          brightGreen: "#6ee7b7",
+          brightYellow: "#fde68a",
+          brightBlue: "#93c5fd",
+          brightMagenta: "#d8b4fe",
+          brightCyan: "#67e8f9",
+          brightWhite: "#ffffff",
+        },
+      });
+
+      const FitCtor = window.FitAddon && window.FitAddon.FitAddon;
+      const fitAddon = typeof FitCtor === "function" ? new FitCtor() : null;
+      if (fitAddon) term.loadAddon(fitAddon);
+
+      const container = $("ptyScreen");
+      container.innerHTML = "";
+      term.open(container);
+      term.writeln("\\x1b[90mClick \\"Connect PTY\\" to attach a full Linux /dev/pts shell over WebSocket (xterm.js).\\x1b[0m");
+
+      term.onData((data) => {
+        sendPtyInput(data);
+      });
+      term.onBinary((data) => {
+        if (!state.pty.ws || state.pty.ws.readyState !== WebSocket.OPEN) return;
+        const buf = new Uint8Array(data.length);
+        for (let i = 0; i < data.length; i++) buf[i] = data.charCodeAt(i) & 0xff;
+        state.pty.ws.send(buf);
+      });
+
+      if (typeof ResizeObserver === "function") {
+        const ro = new ResizeObserver(() => {
+          if (state.termMode === "pty" && $("ptySizeSelect").value === "auto") {
+            syncPtyDimensions();
+          }
+        });
+        ro.observe(container);
+        state.pty.resizeObserver = ro;
+      }
+
+      state.pty.term = term;
+      state.pty.fitAddon = fitAddon;
+      return term;
+    }
+
+    function computeDesiredPtySize() {
+      const sel = $("ptySizeSelect").value || "auto";
+      if (sel !== "auto") {
+        const parts = sel.split("x");
+        return { cols: Number(parts[0]) || 100, rows: Number(parts[1]) || 30, auto: false };
+      }
+      if (state.pty.fitAddon && state.pty.term) {
+        try {
+          const dims = state.pty.fitAddon.proposeDimensions();
+          if (dims && dims.cols >= 10 && dims.rows >= 4) {
+            return { cols: dims.cols, rows: dims.rows, auto: true };
+          }
+        } catch {
+          // ignore before layout
+        }
+      }
+      return { cols: state.pty.term?.cols || 100, rows: state.pty.term?.rows || 30, auto: true };
+    }
+
+    function syncPtyDimensions(forceNotify = false) {
+      const term = state.pty.term;
+      if (!term) return { cols: 100, rows: 30 };
+      const prevCols = term.cols;
+      const prevRows = term.rows;
+      const sel = $("ptySizeSelect").value || "auto";
+      if (sel === "auto" && state.pty.fitAddon) {
+        try {
+          state.pty.fitAddon.fit();
+        } catch {
+          // ignore if container hidden
+        }
+      } else if (sel !== "auto") {
+        const parts = sel.split("x");
+        const cols = Number(parts[0]) || 100;
+        const rows = Number(parts[1]) || 30;
+        if (term.cols !== cols || term.rows !== rows) {
+          term.resize(cols, rows);
+        }
+      }
+      if (
+        state.pty.ws &&
+        state.pty.ws.readyState === WebSocket.OPEN &&
+        (forceNotify || term.cols !== prevCols || term.rows !== prevRows)
+      ) {
+        state.pty.ws.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
+        if (state.pty.meta) {
+          updatePtyUi(
+            true,
+            "pty: " + (state.pty.meta.pts || "pts") + " · pid " + (state.pty.meta.pid ?? "?") + " · " + term.cols + "×" + term.rows,
+            "ok"
+          );
+        }
+      }
+      return { cols: term.cols, rows: term.rows };
     }
 
     function updatePtyUi(connected, label = "pty: disconnected", badgeCls = "muted") {
@@ -1111,144 +1231,6 @@ ${VT100_SOURCE}
       $("ptyCtrlCBtn").disabled = !connected;
       $("ptyCtrlDBtn").disabled = !connected;
       $("ptySendBtn").disabled = !connected;
-    }
-
-    function schedulePtyRender() {
-      if (state.pty.renderScheduled) return;
-      state.pty.renderScheduled = true;
-      requestAnimationFrame(() => {
-        state.pty.renderScheduled = false;
-        renderPtyScreen();
-      });
-    }
-
-    function applyPtyChunk(rawChunk) {
-      if (!state.pty.term) {
-        const { cols, rows } = parsePtySize();
-        state.pty.term = new VT100Emulator({
-          cols,
-          rows,
-          onResponse: (reply) => sendPtyInput(reply),
-        });
-      }
-      state.pty.term.write(rawChunk);
-      schedulePtyRender();
-    }
-
-    function styleKeyOf(cell, isCursor) {
-      if (isCursor) return "__CURSOR__";
-      return (
-        (cell.fg || "") + "|" + (cell.bg || "") + "|" +
-        (cell.bold ? "1" : "0") + (cell.dim ? "1" : "0") +
-        (cell.italic ? "1" : "0") + (cell.underline ? "1" : "0") +
-        (cell.inverse ? "1" : "0")
-      );
-    }
-
-    function renderGridRow(row, cursorCol) {
-      const div = document.createElement("div");
-      div.className = "pty-row";
-      let lastContent = -1;
-      for (let j = row.length - 1; j >= 0; j--) {
-        const c = row[j];
-        if (c.ch !== " " || c.bg || c.inverse || c.underline || j === cursorCol) {
-          lastContent = j;
-          break;
-        }
-      }
-      if (lastContent === -1) {
-        div.textContent = " ";
-        return div;
-      }
-
-      let runText = "";
-      let runKey = null;
-      let runCell = null;
-      let runIsCursor = false;
-
-      const flush = () => {
-        if (!runText) return;
-        if (runIsCursor) {
-          const span = document.createElement("span");
-          span.className = "pty-cursor-cell";
-          span.textContent = runText;
-          div.appendChild(span);
-        } else if (
-          !runCell.fg && !runCell.bg && !runCell.bold && !runCell.dim &&
-          !runCell.italic && !runCell.underline && !runCell.inverse
-        ) {
-          div.appendChild(document.createTextNode(runText));
-        } else {
-          const span = document.createElement("span");
-          let fg = runCell.fg;
-          let bg = runCell.bg;
-          if (runCell.inverse) {
-            const tmp = fg;
-            fg = bg || "#05080f";
-            bg = tmp || "#e6eef9";
-          }
-          if (fg) span.style.color = fg;
-          if (bg) span.style.backgroundColor = bg;
-          if (runCell.bold) span.style.fontWeight = "700";
-          if (runCell.dim) span.style.opacity = "0.65";
-          if (runCell.italic) span.style.fontStyle = "italic";
-          if (runCell.underline) span.style.textDecoration = "underline";
-          span.textContent = runText;
-          div.appendChild(span);
-        }
-        runText = "";
-      };
-
-      for (let j = 0; j <= lastContent; j++) {
-        const cell = row[j];
-        const isCursor = j === cursorCol;
-        const key = styleKeyOf(cell, isCursor);
-        if (key !== runKey) {
-          flush();
-          runKey = key;
-          runCell = cell;
-          runIsCursor = isCursor;
-        }
-        runText += cell.ch;
-      }
-      flush();
-      return div;
-    }
-
-    function renderPtyScreen() {
-      const el = $("ptyScreen");
-      const term = state.pty.term;
-      if (!term) return;
-
-      const frag = document.createDocumentFragment();
-      const showCursor = Boolean(
-        state.pty.ws && state.pty.ws.readyState === WebSocket.OPEN && term.cursorVisible
-      );
-
-      if (!term.inAltScreen) {
-        for (let i = 0; i < term.scrollback.length; i++) {
-          frag.appendChild(renderGridRow(term.scrollback[i], -1));
-        }
-      }
-
-      let maxRow = term.inAltScreen ? term.rows - 1 : term.r;
-      if (!term.inAltScreen) {
-        for (let i = term.rows - 1; i > maxRow; i--) {
-          if (term.lines[i].some((c) => c.ch !== " " || c.bg || c.inverse)) {
-            maxRow = i;
-            break;
-          }
-        }
-      }
-
-      for (let i = 0; i <= maxRow; i++) {
-        const cursorCol = showCursor && i === term.r ? term.c : -1;
-        frag.appendChild(renderGridRow(term.lines[i], cursorCol));
-      }
-
-      el.innerHTML = "";
-      el.appendChild(frag);
-      el.scrollTop = el.scrollHeight;
     }
 
     function disconnectPty() {
@@ -1276,7 +1258,12 @@ ${VT100_SOURCE}
       }
       disconnectPty();
 
-      const { cols, rows } = parsePtySize();
+      const term = ensureXterm();
+      if (!term) return;
+      term.reset();
+      const fitted = syncPtyDimensions(false);
+      const { cols, rows } = fitted.cols >= 10 && fitted.rows >= 4 ? fitted : computeDesiredPtySize();
+
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
       const url = new URL(proto + "//" + location.host + "/v1/sandboxes/" + encodeURIComponent(sbx.id) + "/pty");
       url.searchParams.set("cols", String(cols));
@@ -1286,12 +1273,6 @@ ${VT100_SOURCE}
       const apiKey = $("apiKeyInput").value.trim();
       if (apiKey) url.searchParams.set("token", apiKey);
 
-      state.pty.term = new VT100Emulator({
-        cols,
-        rows,
-        onResponse: (reply) => sendPtyInput(reply),
-      });
-      state.pty.decoder = new TextDecoder();
       state.pty.sandboxId = sbx.id;
       updatePtyUi(false, "pty: connecting...", "warn");
 
@@ -1308,20 +1289,22 @@ ${VT100_SOURCE}
             return;
           }
           if (msg.type === "ready") {
+            state.pty.meta = { pts: msg.pts, pid: msg.pid };
             updatePtyUi(
               true,
               "pty: " + (msg.pts || "pts") + " · pid " + (msg.pid ?? "?") + " · " + msg.cols + "×" + msg.rows,
               "ok"
             );
             toast("PTY attached (" + (msg.pts || "shell") + ")", "ok");
-            $("ptyScreen").focus();
-            renderPtyScreen();
+            syncPtyDimensions(false);
+            term.focus();
           } else if (msg.type === "exit") {
-            applyPtyChunk("\\r\\n[PTY exited: code=" + (msg.code ?? "null") + (msg.signal ? ", signal=" + msg.signal : "") + "]\\r\\n");
+            term.writeln(
+              "\\r\\n\\x1b[90m[PTY exited: code=" + (msg.code ?? "null") + (msg.signal ? ", signal=" + msg.signal : "") + "]\\x1b[0m"
+            );
           }
         } else {
-          const text = state.pty.decoder.decode(new Uint8Array(ev.data), { stream: true });
-          applyPtyChunk(text);
+          term.write(new Uint8Array(ev.data));
         }
       });
 
@@ -1335,7 +1318,6 @@ ${VT100_SOURCE}
           state.pty.ws = null;
           state.pty.sandboxId = null;
           updatePtyUi(false, "pty: disconnected", "muted");
-          renderPtyScreen();
         }
       });
     }
@@ -1350,74 +1332,21 @@ ${VT100_SOURCE}
     $("ptyCtrlCBtn").addEventListener("click", () => {
       if (state.pty.ws && state.pty.ws.readyState === WebSocket.OPEN) {
         sendPtyInput("\\x03");
-        $("ptyScreen").focus();
+        state.pty.term?.focus();
       }
     });
     $("ptyCtrlDBtn").addEventListener("click", () => {
       if (state.pty.ws && state.pty.ws.readyState === WebSocket.OPEN) {
         sendPtyInput("\\x04");
-        $("ptyScreen").focus();
+        state.pty.term?.focus();
       }
     });
     $("ptySizeSelect").addEventListener("change", () => {
-      const { cols, rows } = parsePtySize();
-      if (state.pty.term) {
-        state.pty.term.resize(cols, rows);
-        schedulePtyRender();
-      }
+      const { cols, rows } = syncPtyDimensions(true);
       if (state.pty.ws && state.pty.ws.readyState === WebSocket.OPEN) {
-        state.pty.ws.send(JSON.stringify({ type: "resize", cols, rows }));
         toast("Resized PTY to " + cols + "×" + rows, "ok");
       }
-    });
-
-    $("ptyScreen").addEventListener("keydown", (e) => {
-      if (!state.pty.ws || state.pty.ws.readyState !== WebSocket.OPEN) return;
-      if (e.metaKey) return;
-      if (e.ctrlKey && e.key.length === 1) {
-        const code = e.key.toLowerCase().charCodeAt(0) - 96;
-        if (code >= 1 && code <= 26) {
-          e.preventDefault();
-          sendPtyInput(String.fromCharCode(code));
-          return;
-        }
-      }
-      const appArrows = Boolean(state.pty.term && state.pty.term.appCursorKeys);
-      const keyMap = {
-        Enter: "\\r",
-        Backspace: "\\x7f",
-        Tab: "\\t",
-        Escape: "\\x1b",
-        ArrowUp: appArrows ? "\\x1bOA" : "\\x1b[A",
-        ArrowDown: appArrows ? "\\x1bOB" : "\\x1b[B",
-        ArrowRight: appArrows ? "\\x1bOC" : "\\x1b[C",
-        ArrowLeft: appArrows ? "\\x1bOD" : "\\x1b[D",
-        Home: appArrows ? "\\x1bOH" : "\\x1b[H",
-        End: appArrows ? "\\x1bOF" : "\\x1b[F",
-        Delete: "\\x1b[3~",
-        PageUp: "\\x1b[5~",
-        PageDown: "\\x1b[6~",
-      };
-      if (keyMap[e.key]) {
-        e.preventDefault();
-        sendPtyInput(keyMap[e.key]);
-      } else if (e.key.length === 1 && !e.altKey) {
-        e.preventDefault();
-        sendPtyInput(e.key);
-      }
-    });
-
-    $("ptyScreen").addEventListener("paste", (e) => {
-      if (!state.pty.ws || state.pty.ws.readyState !== WebSocket.OPEN) return;
-      const text = e.clipboardData?.getData("text/plain");
-      if (text) {
-        e.preventDefault();
-        if (state.pty.term && state.pty.term.bracketedPaste) {
-          sendPtyInput("\\x1b[200~" + text + "\\x1b[201~");
-        } else {
-          sendPtyInput(text);
-        }
-      }
+      state.pty.term?.focus();
     });
 
     $("ptyInputForm").addEventListener("submit", (e) => {

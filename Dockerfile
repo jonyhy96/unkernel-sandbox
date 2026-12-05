@@ -7,7 +7,7 @@ WORKDIR /app
 RUN mkdir -p /tmp/unkernel-cache && chown -R node:node /app /tmp/unkernel-cache
 
 COPY package.json ./
-RUN npm install --no-save --omit=dev unkernel@latest \
+RUN npm install --omit=dev --no-audit --no-fund \
     && node -e "import('unkernel').then(() => console.log('unkernel verified'))"
 
 COPY bin ./bin

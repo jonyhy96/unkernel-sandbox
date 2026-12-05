@@ -173,4 +173,37 @@ describe("Streaming Commands (SSE) & Interactive PTY (WebSocket)", () => {
       await env.close();
     }
   });
+
+  it("serves local @xterm/xterm & FitAddon assets without auth and renders valid Playground HTML/JS", async () => {
+    const env = await startServer("asset-test-key");
+    try {
+      for (const [assetPath, expectedType] of [
+        ["/assets/xterm/xterm.js", "application/javascript"],
+        ["/assets/xterm/xterm.css", "text/css"],
+        ["/assets/xterm/addon-fit.js", "application/javascript"],
+      ]) {
+        const res = await fetch(`${env.baseUrl}${assetPath}`);
+        assert.equal(res.status, 200, `Expected 200 for ${assetPath}`);
+        assert.match(res.headers.get("content-type") || "", new RegExp(expectedType));
+        const text = await res.text();
+        assert.ok(text.length > 500, `Expected non-empty bundle for ${assetPath}`);
+      }
+
+      const pgRes = await fetch(`${env.baseUrl}/playground`);
+      assert.equal(pgRes.status, 200);
+      const html = await pgRes.text();
+      assert.match(html, /\/assets\/xterm\/xterm\.css/);
+      assert.match(html, /\/assets\/xterm\/xterm\.js/);
+      assert.match(html, /\/assets\/xterm\/addon-fit\.js/);
+
+      // Validate inline <script> block syntax
+      const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+      assert.ok(scripts.length >= 1);
+      for (const m of scripts) {
+        assert.doesNotThrow(() => new Function(m[1]));
+      }
+    } finally {
+      await env.close();
+    }
+  });
 });
